@@ -5,13 +5,13 @@
 // (raster_stats.cpp; the same rules as the tiler's stats.cpp): every pixel of the full
 // resolution, rows top to bottom each across the whole width, Welford's running mean and M2 in
 // that order (same bits), skipping non-finite samples, the band's nodata value (Float32 bands
-// compare the value rounded to float), and pixels whose mask is 0 when the band's mask is the
-// internal mask or the alpha band (2-band / 4-band 8 / 16-bit rasters). The values are those
+// compare the value rounded to float), and the pixels that are not fully opaque (stats::MaskOfBand:
+// the alpha band of any type, else the internal mask; stats_kernel.h). The values are those
 // a reader decodes from the file: for JPEG the decoded tiles, not the pixels before encoding.
 // The kernels are the tiler's (cog/tiler/stats_kernel.h); DDBT_STATS_MODE: exact sums by
 // default (the tiler's exact mode: the same values for integer bands), compat for Welford's bits.
 //
-// The sidecar "<cog>.stats.json" (version 2) is written as DroneDB writes it.
+// The sidecar "<cog>.stats.json" (version DDBT_STATISTICS_VERSION) is written as DroneDB writes it.
 #pragma once
 
 #include <cstdint>
@@ -30,12 +30,12 @@ struct BandStats {
     uint64_t valid = 0, total = 0;
 };
 
-/// What masks the samples of a band: nothing, a mask (0 = no value), or the alpha band of the pixel.
-enum class StatsMaskKind : uint8_t { kNone, kMask, kAlphaBand };
+/// What hides the pixels of a band (stats::MaskOfBand).
+using StatsMaskKind = stats::MaskKind;
 
 /// Accumulates `rows` rows of `width` pixels of band `band` (0-based) into `acc`: pixels interleaved
 /// (`bands` samples of f.type each), rows `stride` bytes apart; masked by `mask` (rows `maskStride`
-/// bytes apart) for kMask, by the sample of band `alphaBand` for kAlphaBand. One AddRun per row.
+/// bytes apart) for kMask, by the sample of band `alphaBand` for kAlphaBand (stats::AddRun). One AddRun per row.
 template <typename Acc>
 void AddBandRows(Acc& acc, const stats::SampleFilter& f, StatsMaskKind kind, int bands, int band, int alphaBand,
                  const uint8_t* pixels, size_t stride, uint32_t width, uint32_t rows, const uint8_t* mask,
@@ -64,7 +64,7 @@ public:
                      std::optional<double> nodata);
 
     /// Accumulates `rows` full-width rows of band b: pixels interleaved (`bands` samples per
-    /// pixel), rows `stride` bytes apart; `mask` (rows of `width` bytes, 0 = invalid) for kMask.
+    /// pixel), rows `stride` bytes apart; `mask` (rows of `width` bytes, 255 = opaque) for kMask.
     /// Calls for one band must come in row order; different bands may run concurrently.
     void AccumulateRows(int band, const uint8_t* pixels, size_t stride, uint32_t width, uint32_t rows,
                         const uint8_t* mask);
@@ -87,7 +87,7 @@ private:
 };
 
 /// Writes the statistics of `bands` to `path` (DroneDB's schema: bands."<b>" = {max, mean, min, std,
-/// total, valid}, a band without a value left out, computedAt, exact: true, version: 2), atomically
+/// total, valid}, a band without a value left out, tiler::StampStatsFile), atomically
 /// (temporary + rename).
 Status WriteStatsFile(const std::string& path, const std::vector<std::optional<BandStats>>& bands);
 

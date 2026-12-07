@@ -16,8 +16,9 @@
 //   count. A block's sums are its own (set, not added to), so only the flag keeps two reads from
 //   counting one block at once (and from counting it again for nothing). The rules are those of the tiler's exact pass (tiler/stats.h) over the file: a sample
 //   has no value when it is not finite, equals the NoData value of the bands (compared in the
-//   precision of the sample), or its pixel is 0 in the per-dataset mask or, without NoData nor mask,
-//   0 in the alpha band of a 2- or 4-band 8 / 16-bit raster (GDAL's mask rule); a complex band is
+//   precision of the sample), or its pixel is not fully opaque (stats::MaskOfBand: its alpha, in an
+//   alpha band of any type, is not the opaque value; without an alpha band its per-dataset mask is
+//   not 255); a complex band is
 //   measured by its magnitude, a Float16 band as Float32, a 64-bit integer band as Float64; the
 //   values are raw (no scale or offset). Every band has statistics, the alpha band too.
 #pragma once

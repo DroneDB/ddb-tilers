@@ -2,11 +2,11 @@
 // The arithmetic is the tiler's (cog/tiler/stats_kernel.cpp).
 #include "cog/build/stats.h"
 
-#include <ctime>
 #include <filesystem>
 #include <fstream>
 
 #include "cog/tiler/json_lite.h"
+#include "cog/tiler/stats.h"
 
 namespace ddbt::cog::build {
 
@@ -69,18 +69,7 @@ Status WriteStatsFile(const std::string& target, const std::vector<std::optional
         o.obj["total"] = json::Unsigned(s.total);
         b.obj[std::to_string(i + 1)] = std::move(o);
     }
-    j.obj["version"] = json::Unsigned(2);
-    j.obj["exact"] = json::Bool(true);
-    const std::time_t t = std::time(nullptr);
-    std::tm tm{};
-#ifdef _WIN32
-    gmtime_s(&tm, &t);
-#else
-    gmtime_r(&t, &tm);
-#endif
-    char stamp[32];
-    std::strftime(stamp, sizeof(stamp), "%FT%TZ", &tm);
-    j.obj["computedAt"] = json::String(stamp);
+    tiler::StampStatsFile(j);
     const std::string temp = target + ".tmp";
     {
         std::ofstream out(fs::path(std::u8string(temp.begin(), temp.end())), std::ios::trunc | std::ios::binary);

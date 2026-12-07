@@ -60,7 +60,7 @@ std::string WithoutTime(const std::string& path) {
     return std::regex_replace(Bytes(path), std::regex("\"computedAt\"\\s*:\\s*\"[^\"]*\""), "");
 }
 
-// The bands of a statistics file (1-based), and whether it says it is exact, version 2
+// The bands of a statistics file (1-based), and whether it says it is exact, of the version of now
 struct StatsFile {
     bool valid = false;
     std::map<int, BandStats> bands;
@@ -74,7 +74,7 @@ StatsFile ReadStatsFile(const std::string& path) {
     const json::Value* exact = j->Find("exact");
     const json::Value* bands = j->Find("bands");
     const json::Value* at = j->Find("computedAt");
-    f.valid = version != nullptr && version->num == 2 && exact != nullptr && exact->b && bands != nullptr &&
+    f.valid = version != nullptr && version->u == DDBT_STATISTICS_VERSION && exact != nullptr && exact->b && bands != nullptr &&
               bands->IsObject() && at != nullptr && at->kind == json::Value::Kind::kString;
     if (!f.valid) return f;
     for (const auto& [key, v] : bands->obj) {
@@ -197,7 +197,7 @@ std::vector<Case> SynthCases() {
         cases.push_back({"rgba", s});
     }
     {
-        // A 16-bit alpha masks a pixel where alpha / 257 is 0 (GDAL's rescaled alpha): 0 and 200
+        // A 16-bit alpha of 0 .. 65535: only 65535 is opaque (0, 200 and 257 are not)
         syn::SynthSpec s = syn::Spec(200, 4, 2);
         s.height = 150;
         s.tile = 64;
@@ -362,11 +362,11 @@ TEST(SourceStatistics, CountEveryPixelOnceWhenAGradedAlphaMakesTheBuildReadTheSo
     EXPECT_EQ(rep.sourceBlocksCounted, 20u);
     ExpectStats(stats, TilerReference(in), "ramp");
     EXPECT_EQ(rep.sourceBlocksCountedAfter, 0u);
-    // Every band of 1200 x 800 pixels, the colour bands without the 204 columns of alpha 0 (the ramp
-    // starts at 0 and reaches 1 at column 204)
+    // Every band of 1200 x 800 pixels, the colour bands only in the 200 columns of alpha 255 (the ramp is
+    // partly transparent up to column 1000)
     const StatsFile f = ReadStatsFile(stats);
     ASSERT_EQ(f.bands.size(), 4u);
-    EXPECT_EQ(f.bands.at(1).valid, 996u * 800u);
+    EXPECT_EQ(f.bands.at(1).valid, 200u * 800u);
     EXPECT_EQ(f.bands.at(4).valid, 1200u * 800u);
 }
 
@@ -418,7 +418,9 @@ std::vector<std::optional<BandStats>> PixelReference(const std::string& path) {
     EXPECT_TRUE(s.Type() == tiff::SampleType::kU8 || s.Type() == tiff::SampleType::kU16) << path;
     const int n = s.Bands();
     const bool wide = s.Type() == tiff::SampleType::kU16;
-    const bool alphaRule = !s.HasMask() && !s.NoData() && AlphaMaskRule(n, s.AlphaBand(), s.Type());
+    const int alphaBand = s.AlphaBand();
+    // The opaque value of the alpha band: the all-ones value of its largest sample
+    double opaque = std::numeric_limits<double>::quiet_NaN();
     // Calls fn(band, value) for every sample with a value
     const auto visit = [&](const auto& fn) {
         std::vector<uint8_t> block(s.BlockBytes()), mask(static_cast<size_t>(s.BlockWidth()) * s.BlockHeight());
@@ -431,7 +433,6 @@ std::vector<std::optional<BandStats>> PixelReference(const std::string& path) {
                 for (uint32_t y = 0; y < s.BlockHeight() && by * s.BlockHeight() + y < s.Height(); ++y)
                     for (uint32_t x = 0; x < s.BlockWidth() && bx * s.BlockWidth() + x < s.Width(); ++x) {
                         const size_t px = static_cast<size_t>(y) * s.BlockWidth() + x;
-                        if (s.HasMask() && mask[px] == 0) continue;
                         const auto sample = [&](int b) -> uint64_t {
                             const uint8_t* p = block.data() + px * s.PixelBytes() + static_cast<size_t>(b) * s.SampleSize();
                             if (!wide) return *p;
@@ -439,10 +440,12 @@ std::vector<std::optional<BandStats>> PixelReference(const std::string& path) {
                             std::memcpy(&v, p, 2);
                             return v;
                         };
-                        const bool transparent =
-                            alphaRule && (wide ? sample(s.AlphaBand()) / 257 : sample(s.AlphaBand())) == 0;
+                        // Only the pixels the raster shows fully opaque: the alpha band hides the others from
+                        // every band but itself, else the mask (where it is not 255)
+                        const bool maskHides = s.HasMask() && mask[px] != 255;
+                        const bool alphaHides = alphaBand >= 0 && static_cast<double>(sample(alphaBand)) != opaque;
                         for (int b = 0; b < n; ++b) {
-                            if (transparent && b != s.AlphaBand()) continue;
+                            if (alphaBand >= 0 && b != alphaBand ? alphaHides : maskHides) continue;
                             const uint64_t v = sample(b);
                             if (s.NoData() && static_cast<double>(v) == *s.NoData()) continue;
                             fn(static_cast<size_t>(b), v);
@@ -455,6 +458,14 @@ std::vector<std::optional<BandStats>> PixelReference(const std::string& path) {
         double lo = 1e300, hi = -1e300, mean = 0, m2 = 0;
     };
     std::vector<Acc> acc(static_cast<size_t>(n));
+    if (alphaBand >= 0) {
+        // Every alpha sample, before the opaque value is known (the alpha band is never hidden by itself)
+        double hi = 0;
+        visit([&](size_t b, uint64_t v) {
+            if (static_cast<int>(b) == alphaBand) hi = std::max(hi, static_cast<double>(v));
+        });
+        opaque = ddbtAlphaOpaqueValue(hi);
+    }
     visit([&](size_t b, uint64_t v) {
         Acc& a = acc[b];
         a.sum += v;

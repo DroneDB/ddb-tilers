@@ -24,6 +24,7 @@
 #include "cog/build/cog_builder.h"
 #include "cog/tiff/tiff_reader.h"
 #include "cog/tiler/json_lite.h"
+#include "ddbt/ddbt.h"
 
 namespace ddbt::cog::build {
 namespace {
@@ -376,14 +377,18 @@ double BandValue(int bytes, int b) {
     return bytes == 2 ? 1000 + 100 * b : 60 + 20 * b;
 }
 
-syn::SynthSpec MultispectralSource(int bytes) {
+// The alpha of MultispectralSource
+bool MultispectralOpaque(uint32_t x, uint32_t y) { return x + y >= 500; }
+
+// `zeros`: the data bands hold 0 under the transparent pixels, as ODM writes them
+syn::SynthSpec MultispectralSource(int bytes, bool zeros = false) {
     syn::SynthSpec s = syn::Spec(1200, 6, bytes == 2 ? 2 : bytes);
     s.height = 800;
     s.tile = 256;
     s.extraSamples = {0, 0, 0, 0, 2};  // the last one unassociated alpha
-    const auto value = [bytes](int b, uint32_t x, uint32_t y) -> double {
-        if (b == 5) return x + y < 500 ? 0.0 : 255.0;
-        return BandValue(bytes, b);
+    const auto value = [bytes, zeros](int b, uint32_t x, uint32_t y) -> double {
+        if (b == 5) return MultispectralOpaque(x, y) ? 255.0 : 0.0;
+        return zeros && !MultispectralOpaque(x, y) ? 0.0 : BandValue(bytes, b);
     };
     if (bytes == 2) {
         s.sampleFormat = 1;
@@ -461,6 +466,80 @@ TEST(WarpTransparency, AnAlphaBandOfAnyTypeMasksTheOverviews) {
             EXPECT_EQ(mixed, 0u) << "band values of opaque pixels that are not the source's";
             EXPECT_EQ(leftOver, 0u) << "band values under transparent pixels";
         }
+    }
+}
+
+// A band of a statistics file (the sidecar of a build, its source statistics), and the file's version
+struct StatsOfBand {
+    uint64_t version = 0, valid = 0, total = 0;
+    double min = 0, max = 0, mean = 0;
+};
+
+StatsOfBand ReadStatsOfBand(const std::string& file, int band) {
+    StatsOfBand out;
+    std::ifstream in(file);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const auto j = tiler::json::Parse(ss.str());
+    EXPECT_TRUE(j && j->IsObject()) << file;
+    if (!j || !j->IsObject()) return out;
+    if (const tiler::json::Value* v = j->Find("version")) out.version = v->u;
+    const tiler::json::Value* bands = j->Find("bands");
+    const tiler::json::Value* b = bands != nullptr ? bands->Find(std::to_string(band)) : nullptr;
+    EXPECT_NE(b, nullptr) << file << " band " << band;
+    if (b == nullptr) return out;
+    out.valid = b->Find("valid")->u;
+    out.total = b->Find("total")->u;
+    out.min = b->Find("min")->num;
+    out.max = b->Find("max")->num;
+    out.mean = b->Find("mean")->num;
+    return out;
+}
+
+// The statistics a build writes, of the COG (its sidecar) and of its input (sourceStatistics), count only the
+// pixels an alpha band of any type shows fully opaque, and say the version of that rule: the alpha of a
+// multispectral orthophoto (5 bands and an alpha that GDAL's mask rule does not take) hid nothing, so the 0
+// under its transparent pixels pulled the minimum and the mean of every band down (valid = total).
+TEST(WarpTransparency, TheStatisticsOfABuildCountThePixelsAnAlphaOfAnyTypeShowsOpaque) {
+    TempDir dir;
+    for (const int bytes : {4, 2, 1}) {
+        SCOPED_TRACE("sample bytes " + std::to_string(bytes));
+        const syn::SynthSpec spec = MultispectralSource(bytes, true);
+        const std::string in = dir.File("zeros" + std::to_string(bytes) + ".tif");
+        const std::string out = dir.File("zeros" + std::to_string(bytes) + "-cog.tif");
+        const std::string source = out + ".source.stats.json";
+        syn::WriteSynth(in, spec);
+        BuildOptions options;
+        options.sourceStatistics = source;
+        BuildReport rep;
+        const Status st = BuildCog(in, out, options, &rep);
+        ASSERT_TRUE(st.ok()) << st.message();
+        ASSERT_EQ(rep.transparency, "alpha");
+        uint64_t sourceOpaque = 0;
+        for (uint32_t y = 0; y < spec.height; ++y)
+            for (uint32_t x = 0; x < spec.width; ++x) sourceOpaque += MultispectralOpaque(x, y) ? 1u : 0u;
+        const Output o = ReadOutput(out);
+        ASSERT_EQ(o.bands.size(), 6u);
+        uint64_t outputOpaque = 0;
+        for (size_t i = 0; i < size_t{o.width} * o.height; ++i) outputOpaque += SampleOf(o.bands[5], i, bytes) == 255 ? 1u : 0u;
+        for (int b = 0; b < 5; ++b) {
+            SCOPED_TRACE("band " + std::to_string(b + 1));
+            const StatsOfBand cog = ReadStatsOfBand(out + ".stats.json", b + 1);
+            EXPECT_EQ(cog.version, uint64_t{DDBT_STATISTICS_VERSION});
+            EXPECT_EQ(cog.valid, outputOpaque);
+            EXPECT_LT(cog.valid, cog.total);
+            EXPECT_EQ(cog.min, BandValue(bytes, b)) << "the 0 under the transparent pixels counted";
+            EXPECT_EQ(cog.max, BandValue(bytes, b));
+            const StatsOfBand input = ReadStatsOfBand(source, b + 1);
+            EXPECT_EQ(input.version, uint64_t{DDBT_STATISTICS_VERSION});
+            EXPECT_EQ(input.valid, sourceOpaque);
+            EXPECT_EQ(input.total, uint64_t{spec.width} * spec.height);
+            EXPECT_EQ(input.min, BandValue(bytes, b));
+            EXPECT_EQ(input.mean, BandValue(bytes, b));
+        }
+        // The alpha band counts every pixel
+        EXPECT_EQ(ReadStatsOfBand(out + ".stats.json", 6).valid, uint64_t{o.width} * o.height);
+        EXPECT_EQ(ReadStatsOfBand(source, 6).valid, uint64_t{spec.width} * spec.height);
     }
 }
 

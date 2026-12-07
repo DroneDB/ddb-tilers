@@ -5,8 +5,10 @@
 //
 // - Exact statistics only: one pass over every pixel of the full-resolution image, the pixels
 //   without a value left out (the band's NoData value, or the override, compared in the precision
-//   of the sample: a Float32 band against the value rounded to float; non-finite samples; a zero
-//   in the mask of the band when its mask is per dataset or alpha, not nodata).
+//   of the sample: a Float32 band against the value rounded to float; non-finite samples; the
+//   pixels that are not fully opaque: an alpha band of any type hides those whose alpha is not its
+//   opaque value from every band but itself, else the internal mask those where it is not 255; see
+//   stats_kernel.h).
 // - The arithmetic (stats_kernel.h), by DDBT_STATS_MODE:
 //   compat (opt-in): Welford's accumulation in DroneDB's order (rows top to bottom, each across
 //   the whole width), so mean and standard deviation are DroneDB's bits. Chunks of block rows are
@@ -20,7 +22,8 @@
 //   files by canonical path and file identity, as DroneDB's MaxEntries, each with an LRU of
 //   kMaxStatsNodataKeysPerFile NoData keys), then the
 //   "<raster>.stats.json" sidecar when it is fresh (not older than the raster), parses, says
-//   "exact": true and has the entry ("bands"."<b>", or "overrides"."<%.17g nodata>"."<b>"), then
+//   "exact": true and a "version" of DDBT_STATISTICS_VERSION or later (ddbt.h: a sidecar counted
+//   with the rules before is computed again) and has the entry ("bands"."<b>", or "overrides"."<%.17g nodata>"."<b>"), then
 //   the computation. Concurrent requests for a missing key wait for one computation.
 // - Writing the sidecar: DroneDB writes one next to a raster it considers its own artefact (a
 //   ".ddb/build/<key>/" build output, its cache's artefacts). The tiler never writes next to its
@@ -43,6 +46,9 @@
 namespace ddbt::cog::tiler {
 
 class CogSource;
+namespace json {
+struct Value;
+}
 
 struct BandStatistics {
     double min = 0, max = 0, mean = 0, stdDev = 0;
@@ -89,6 +95,14 @@ std::vector<std::optional<BandStatistics>> ComputeBandStatistics(const CogSource
 /// The sidecar part alone (tests): the entry of (band, nodata) of the sidecar next to `rasterPath`.
 std::optional<BandStatistics> ReadStatsSidecar(const std::string& rasterPath, int band,
                                                const std::optional<double>& nodata);
+
+/// Whether a statistics file (a sidecar, the source statistics of a build), parsed, holds statistics
+/// counted with the rules of now: "exact": true and a "version" of DDBT_STATISTICS_VERSION or later.
+bool IsCurrentStatsFile(const json::Value& j);
+
+/// Stamps a statistics file about to be written: "version" DDBT_STATISTICS_VERSION, "exact": true and
+/// "computedAt" (now, UTC).
+void StampStatsFile(json::Value& j);
 
 /// DroneDB's nodataKey: "" (no override), "nan", or "%.17g".
 std::string NodataKey(const std::optional<double>& nodata);

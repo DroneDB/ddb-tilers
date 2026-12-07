@@ -50,7 +50,7 @@ struct Plan {
     Transparency transparency = Transparency::kNone;
     int alphaBand = -1;  // the alpha band (kAlpha: it masks the others; kMask: averaged with itself)
     /// kAlpha: the alpha band is GDAL's mask band of the others (AlphaMaskRule: the last of 2 / 4 bands
-    /// of 8 / 16-bit samples), so it also masks their statistics, a 16-bit alpha is a mask of alpha / 257
+    /// of 8 / 16-bit samples), so a 16-bit alpha is a mask of alpha / 257
     /// and its own overviews are resampled unmasked, as GDAL computes them. Any other alpha band (Float32,
     /// a multispectral image's) masks the overviews all the same: GDAL would resample it as data, with a
     /// kernel that rings at its edge (negative alphas, alphas between transparent and opaque around a

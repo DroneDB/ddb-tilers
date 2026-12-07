@@ -519,17 +519,13 @@ public:
             }
         }
         if (options_.statistics) {
+            // The output's alpha band (of any type) hides the pixels of the other bands that are not fully
+            // opaque, else its internal mask (stats::MaskOfBand)
             std::vector<StatsAccumulator::MaskKind> masks(static_cast<size_t>(plan.bands), StatsAccumulator::MaskKind::kNone);
-            int alpha = -1;
-            for (int b = 0; b < plan.bands; ++b) {
-                if (plan.MaskOut()) {
-                    masks[static_cast<size_t>(b)] = StatsAccumulator::MaskKind::kMask;
-                } else if (plan.transparency == Transparency::kAlpha && plan.alphaIsGdalMask &&
-                           b != plan.alphaBand) {
-                    masks[static_cast<size_t>(b)] = StatsAccumulator::MaskKind::kAlphaBand;
-                    alpha = plan.alphaBand;
-                }
-            }
+            const bool hasAlpha = plan.transparency == Transparency::kAlpha && plan.alphaBand >= 0;
+            for (int b = 0; b < plan.bands; ++b)
+                masks[static_cast<size_t>(b)] = stats::MaskOfBand(b == plan.alphaBand, hasAlpha, plan.MaskOut());
+            const int alpha = hasAlpha ? plan.alphaBand : -1;
             if (plan.complex) {
                 // GDAL's statistics of a complex band are those of its magnitude (sqrt(re^2 + im^2)):
                 // the strips' magnitudes, one Float64 band per complex band
@@ -1198,22 +1194,32 @@ private:
     }
 
     void RunStats(exec::TaskGroup& g, const std::shared_ptr<Strip>& s) {
+        // The internal mask as a reader of the output sees it: a 1-bit mask makes every value above 0
+        // opaque (EncodeMaskBlock), so a warped edge of the strip's mask (between 0 and 255) counts
+        std::shared_ptr<std::vector<uint8_t>> written;
+        const uint8_t* mask = s->mask.get();
+        if (mask != nullptr && plan_.MaskOut() && plan_.MaskBits() == 1) {
+            written = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(s->rows) * s->width);
+            std::transform(mask, mask + written->size(), written->begin(),
+                           [](uint8_t m) { return static_cast<uint8_t>(m != 0 ? 255 : 0); });
+            mask = written->data();
+        }
         if (plan_.complex) {
             // The magnitudes of the strip, then each complex band's statistics over them
             const int nb = plan_.bands / 2;
             auto magnitudes = std::make_shared<std::vector<double>>(Magnitudes(*s));
             const size_t stride = static_cast<size_t>(s->width) * static_cast<size_t>(nb) * sizeof(double);
             for (int b = 0; b < nb; ++b) {
-                g.Spawn([this, s, b, magnitudes, stride] {
+                g.Spawn([this, s, b, magnitudes, stride, written, mask] {
                     stats_->AccumulateRows(b, reinterpret_cast<const uint8_t*>(magnitudes->data()), stride, s->width,
-                                           s->rows, s->mask.get());
+                                           s->rows, mask);
                 });
             }
             return;
         }
         for (int b = 0; b < plan_.bands; ++b) {
-            g.Spawn([this, s, b] {
-                stats_->AccumulateRows(b, s->pixels.get(), s->Stride(), s->width, s->rows, s->mask.get());
+            g.Spawn([this, s, b, written, mask] {
+                stats_->AccumulateRows(b, s->pixels.get(), s->Stride(), s->width, s->rows, mask);
             });
         }
     }

@@ -40,7 +40,11 @@ rows it reads exist. Every source block is decoded once. Details:
 - Fully transparent tiles are not written (sparse COG); classic TIFF unless the file is larger
   than 4 GiB.
 - Exact statistics are accumulated during the pass (no second read); on request
-  (`sourceStatistics`) those of the input's own pixels too, counted as the pass reads them.
+  (`sourceStatistics`) those of the input's own pixels too, counted as the pass reads them. They
+  count only the pixels the raster shows fully opaque: with an alpha band of any type, those whose
+  alpha is its opaque value (`ddbtAlphaOpaqueValue`: the all-ones value that holds the largest
+  alpha, 255 for an alpha of 0 .. 255 in any sample type), else those whose per-dataset mask is 255.
+  A statistics file of an earlier `version` than `DDBT_STATISTICS_VERSION` is not used.
 - The output appears atomically (a temporary file, then a rename).
 
 **COG tiler.** One shared, immutable reader per file and a decoded-block cache with one byte

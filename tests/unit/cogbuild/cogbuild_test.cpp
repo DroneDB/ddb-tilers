@@ -388,7 +388,7 @@ void CheckOwnGrid(const SourceCog& src, const std::string& out, const char* code
     const auto j = tiler::json::Parse(ss.str());
     ASSERT_TRUE(j && j->IsObject());
     ASSERT_NE(j->Find("bands"), nullptr);
-    EXPECT_EQ(j->Find("version")->u, 2u);
+    EXPECT_EQ(j->Find("version")->u, uint64_t{DDBT_STATISTICS_VERSION});
     EXPECT_TRUE(j->Find("exact")->b);
     EXPECT_EQ(j->Find("bands")->obj.size(), static_cast<size_t>(src.bands));
 }
