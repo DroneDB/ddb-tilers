@@ -36,6 +36,7 @@
 #include "cog/tiler/stats_kernel.h"
 #include "core/exec/parallel_for.h"
 #include "core/exec/task_group.h"
+#include "ddbt/ddbt.h"
 
 namespace ddbt::cog::tiler {
 
@@ -134,13 +135,12 @@ std::optional<json::Value> ReadFreshSidecarLocked(const std::string& raster) {
     std::stringstream ss;
     ss << in.rdbuf();
     auto v = json::Parse(ss.str());
-    if (!v || !v->IsObject()) return std::nullopt;
-    const json::Value* exact = v->Find("exact");
-    if (exact == nullptr || exact->kind != json::Value::Kind::kBool || !exact->b) return std::nullopt;
+    if (!v || !IsCurrentStatsFile(*v)) return std::nullopt;
     return v;
 }
 
-// The sidecar of the raster if it exists, is not older than the raster, parses and has "exact": true.
+// The sidecar of the raster if it exists, is not older than the raster, parses, has "exact": true and
+// the version of the rules of now.
 std::optional<json::Value> ReadFreshSidecar(const std::string& raster) {
     std::lock_guard lock(SidecarMutex(raster));
     return ReadFreshSidecarLocked(raster);
@@ -195,18 +195,7 @@ void WriteSidecar(const std::string& raster, int band, const BandStatistics& s, 
             k.kind = json::Value::Kind::kObject;
             k.obj[std::to_string(band)] = StatsToJson(s);
         }
-        j.obj["version"] = json::Unsigned(2);
-        j.obj["exact"] = json::Bool(true);
-        const std::time_t t = std::time(nullptr);
-        std::tm tm{};
-#ifdef _WIN32
-        gmtime_s(&tm, &t);
-#else
-        gmtime_r(&t, &tm);
-#endif
-        char stamp[32];
-        std::strftime(stamp, sizeof(stamp), "%FT%TZ", &tm);
-        j.obj["computedAt"] = json::String(stamp);
+        StampStatsFile(j);
         // Written to a temporary of this process and thread (pid + random suffix), renamed over the
         // sidecar: readers see the old or the new file, never a partial one. The threads of this
         // process take turns (SidecarMutex); two processes adding entries at once may drop one of
@@ -241,17 +230,11 @@ void WriteSidecar(const std::string& raster, int band, const BandStatistics& s, 
     }
 }
 
-// The mask of band b of the file used by the statistics (BandAccumulator): per dataset or alpha.
-enum class StatsMask { kNone, kInternal, kAlphaBand };
-
-StatsMask MaskOfBand(const CogSource& src, int b) {
-    if (src.Levels()[0].maskIfd) return StatsMask::kInternal;
-    if (src.Band(b).nodata) return StatsMask::kNone;  // GMF_NODATA
-    const int n = src.BandCount();
-    const bool alphaType = src.Type() == PixelType::kU8 || src.Type() == PixelType::kU16;
-    if (alphaType && n == 2 && b == 1 && src.Band(2).interp == ColorInterp::kAlpha) return StatsMask::kAlphaBand;
-    if (alphaType && n == 4 && b <= 3 && src.Band(4).interp == ColorInterp::kAlpha) return StatsMask::kAlphaBand;
-    return StatsMask::kNone;
+// What hides the pixels of band b (1-based) of the file from the statistics (stats::MaskOfBand): its
+// alpha band, else its internal mask. A complex raster has no alpha (its components are not bands).
+stats::MaskKind MaskOfBand(const CogSource& src, int b) {
+    const bool hasAlpha = src.AlphaBand() > 0 && !src.Reader().Ifd(src.Levels()[0].ifd).complex;
+    return stats::MaskOfBand(b == src.AlphaBand(), hasAlpha, src.Levels()[0].maskIfd.has_value());
 }
 
 tiff::SampleType ToSampleType(PixelType t) {
@@ -285,7 +268,7 @@ struct PassPlan {
     int W = 0, H = 0;
     std::vector<int> want;
     std::vector<stats::SampleFilter> filters;
-    std::vector<StatsMask> masks;
+    std::vector<stats::MaskKind> masks;
     bool contig = true;
     std::vector<uint32_t> planes;  // planes decoded per block (contig: plane 0 only)
     int alphaBand = 0;             // 1-based
@@ -409,12 +392,12 @@ void AddRegionRow(const PassPlan& pp, const Region& g, size_t i, int ry, Acc& ac
         const uint8_t* p = blk.data() + static_cast<size_t>(ry) * blk.rowStride +
                            (pp.contig ? static_cast<size_t>(pp.want[i] - 1) * ss : 0);
         const uint8_t* alpha = nullptr;
-        if (pp.masks[i] == StatsMask::kAlphaBand) {
+        if (pp.masks[i] == stats::MaskKind::kAlphaBand) {
             const tiff::DecodedBlock& ab = pp.contig ? blk : g.Block(pp.planes.size() - 1, bc);
             alpha = ab.data() + static_cast<size_t>(ry) * ab.rowStride +
                     (pp.contig ? static_cast<size_t>(pp.alphaBand - 1) * ss : 0);
         }
-        const uint8_t* m = pp.masks[i] == StatsMask::kInternal
+        const uint8_t* m = pp.masks[i] == stats::MaskKind::kMask
                                ? g.mask.data() + static_cast<size_t>(ry) * static_cast<size_t>(rw) + (x0 - g.x0)
                                : nullptr;
         stats::AddRun(acc, pp.filters[i], p, step, static_cast<uint32_t>(vw), m, alpha);
@@ -532,10 +515,10 @@ std::vector<std::optional<BandStatistics>> ComputePass(const CogSource& src, con
         const std::optional<double> nd = nodata ? nodata : src.Band(b).nodata;
         pp.filters.push_back(stats::SampleFilter{st, nd.has_value(), nd.value_or(0)});
         pp.masks.push_back(MaskOfBand(src, b));
-        needInternal |= pp.masks.back() == StatsMask::kInternal;
-        needAlpha |= pp.masks.back() == StatsMask::kAlphaBand;
+        needInternal |= pp.masks.back() == stats::MaskKind::kMask;
+        needAlpha |= pp.masks.back() == stats::MaskKind::kAlphaBand;
     }
-    pp.alphaBand = src.BandCount() == 2 ? 2 : 4;
+    pp.alphaBand = src.AlphaBand();
     pp.contig = pp.info->IsPixelInterleaved();
     if (pp.contig) {
         pp.planes.push_back(0);
@@ -571,6 +554,29 @@ bool SidecarWritesEnabled() {
 }
 
 }  // namespace
+
+bool IsCurrentStatsFile(const json::Value& j) {
+    if (!j.IsObject()) return false;
+    const json::Value* exact = j.Find("exact");
+    if (exact == nullptr || exact->kind != json::Value::Kind::kBool || !exact->b) return false;
+    const json::Value* version = j.Find("version");
+    return version != nullptr && version->isUint && version->u >= DDBT_STATISTICS_VERSION;
+}
+
+void StampStatsFile(json::Value& j) {
+    j.obj["version"] = json::Unsigned(DDBT_STATISTICS_VERSION);
+    j.obj["exact"] = json::Bool(true);
+    const std::time_t t = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%FT%TZ", &tm);
+    j.obj["computedAt"] = json::String(stamp);
+}
 
 std::string NodataKey(const std::optional<double>& nodata) {
     if (!nodata) return "";

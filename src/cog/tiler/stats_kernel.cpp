@@ -9,6 +9,8 @@
 // target gives the same bits.
 #include "cog/tiler/stats_kernel.h"
 
+#include "ddbt/ddbt.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -39,13 +41,53 @@ inline T LoadT(const uint8_t* p) {
     return t;
 }
 
-// The alpha sample as GDAL's mask of an alpha band reads it: 8-bit as is, 16-bit rescaled
-// (GDALRescaledAlphaBand: alpha / 257). Alpha masks only 8 / 16-bit rasters.
+// Whether the pixel of alpha sample `p` is fully opaque: its alpha is the opaque value of the
+// accumulator (NaN, when no alpha was above 0, is no alpha's).
 template <typename T>
-inline bool AlphaZero(const uint8_t* p) {
-    const T a = LoadT<T>(p);
-    if constexpr (std::is_same_v<T, uint16_t>) return (a / 257) == 0;
-    return a == 0;
+inline bool AlphaOpaque(const uint8_t* p, double opaque) {
+    return static_cast<double>(LoadT<T>(p)) == opaque;
+}
+
+// Whether a mask byte says its pixel is fully opaque
+inline bool MaskOpaque(uint8_t m) { return m == 255; }
+
+// The largest of `count` alpha samples `step` bytes apart (NaN samples left out), -inf for none.
+template <typename T>
+double AlphaMaximum(const uint8_t* alpha, size_t step, uint32_t count) {
+    double hi = -std::numeric_limits<double>::infinity();
+    for (uint32_t x = 0; x < count; ++x, alpha += step) {
+        const double a = static_cast<double>(LoadT<T>(alpha));
+        if (a > hi) hi = a;
+    }
+    return hi;
+}
+
+// Whether opaque value `a` (of a later run or chunk) replaces `b`: every pixel counted at b was
+// not fully opaque under a.
+inline bool RaisesOpaque(double a, double b) { return !std::isnan(a) && (std::isnan(b) || a > b); }
+inline bool SameOpaque(double a, double b) { return a == b || (std::isnan(a) && std::isnan(b)); }
+
+// Before a run with alpha samples: the opaque value of its largest alpha, and when that raises the
+// accumulator's, the accumulator starts again at it (what it counted was not fully opaque).
+template <typename Acc>
+void AdoptRunOpaque(Acc& acc, tiff::SampleType type, const uint8_t* alpha, size_t step, uint32_t count) {
+    double hi = -std::numeric_limits<double>::infinity();
+    switch (type) {
+        case tiff::SampleType::kU8: hi = AlphaMaximum<uint8_t>(alpha, step, count); break;
+        case tiff::SampleType::kI8: hi = AlphaMaximum<int8_t>(alpha, step, count); break;
+        case tiff::SampleType::kU16: hi = AlphaMaximum<uint16_t>(alpha, step, count); break;
+        case tiff::SampleType::kI16: hi = AlphaMaximum<int16_t>(alpha, step, count); break;
+        case tiff::SampleType::kU32: hi = AlphaMaximum<uint32_t>(alpha, step, count); break;
+        case tiff::SampleType::kI32: hi = AlphaMaximum<int32_t>(alpha, step, count); break;
+        case tiff::SampleType::kF32: hi = AlphaMaximum<float>(alpha, step, count); break;
+        case tiff::SampleType::kF64: hi = AlphaMaximum<double>(alpha, step, count); break;
+        default: return;
+    }
+    const double opaque = ddbtAlphaOpaqueValue(hi);
+    if (RaisesOpaque(opaque, acc.opaque)) {
+        acc = Acc{};
+        acc.opaque = opaque;
+    }
 }
 
 // --- double-double arithmetic (Knuth's TwoSum, FMA products) ------------------------------------
@@ -131,13 +173,14 @@ void WelfordRun(Welford& acc, const SampleFilter& f, const uint8_t* p, size_t st
     // state behind references would be stored and reloaded at every sample.
     double mean = acc.mean, m2 = acc.m2, lo = acc.lo, hi = acc.hi;
     uint64_t n = acc.n;
+    const double opaque = acc.opaque;
     const bool hasNd = f.hasNodata;
     const double nd = f.nodata;
     const bool ndNan = hasNd && std::isnan(nd);
     const float ndF = static_cast<float>(nd);
     for (uint32_t x = 0; x < count; ++x, p += step) {
-        if (mask != nullptr && mask[x] == 0) continue;
-        if (alpha != nullptr && AlphaZero<T>(alpha + static_cast<size_t>(x) * step)) continue;
+        if (mask != nullptr && !MaskOpaque(mask[x])) continue;
+        if (alpha != nullptr && !AlphaOpaque<T>(alpha + static_cast<size_t>(x) * step, opaque)) continue;
         const T t = LoadT<T>(p);
         const double v = static_cast<double>(t);
         if constexpr (std::is_floating_point_v<T>) {
@@ -172,6 +215,7 @@ void ExactIntRun(ExactSums& acc, const SampleFilter& f, const uint8_t* p, size_t
                  const uint8_t* mask, const uint8_t* alpha) {
     T ndT{};
     const bool ndHit = IntegerNodata<T>(f, ndT);
+    const double opaque = acc.opaque;
     constexpr uint32_t kSubRun = uint32_t{1} << 24;
     for (uint32_t base = 0; base < count; base += kSubRun) {
         const uint32_t end = std::min(count, base + kSubRun);
@@ -182,8 +226,8 @@ void ExactIntRun(ExactSums& acc, const SampleFilter& f, const uint8_t* p, size_t
         for (uint32_t x = base; x < end; ++x, q += step) {
             const T t = LoadT<T>(q);
             bool valid = !(ndHit && t == ndT);
-            if (mask != nullptr) valid = valid && mask[x] != 0;
-            if (alpha != nullptr) valid = valid && !AlphaZero<T>(alpha + static_cast<size_t>(x) * step);
+            if (mask != nullptr) valid = valid && MaskOpaque(mask[x]);
+            if (alpha != nullptr) valid = valid && AlphaOpaque<T>(alpha + static_cast<size_t>(x) * step, opaque);
             const int64_t v = valid ? static_cast<int64_t>(t) : 0;
             s += v;
             cnt += valid ? 1u : 0u;
@@ -226,9 +270,10 @@ void ExactFloatRun(ExactSums& acc, const SampleFilter& f, const uint8_t* p, size
     DoubleDouble sum[4], sq[4];
     double lo = acc.lo, hi = acc.hi;
     uint64_t n = 0;
+    const double opaque = acc.opaque;
     for (uint32_t x = 0; x < count; ++x, p += step) {
-        if (mask != nullptr && mask[x] == 0) continue;
-        if (alpha != nullptr && AlphaZero<T>(alpha + static_cast<size_t>(x) * step)) continue;
+        if (mask != nullptr && !MaskOpaque(mask[x])) continue;
+        if (alpha != nullptr && !AlphaOpaque<T>(alpha + static_cast<size_t>(x) * step, opaque)) continue;
         const T t = LoadT<T>(p);
         const double v = static_cast<double>(t);
         if (!std::isfinite(v)) continue;
@@ -303,16 +348,22 @@ HWY_EXPORT(AddRunExactImpl);
 
 void AddRun(Welford& a, const SampleFilter& f, const uint8_t* p, size_t step, uint32_t count, const uint8_t* mask,
             const uint8_t* alpha) {
+    if (alpha != nullptr) AdoptRunOpaque(a, f.type, alpha, step, count);
     HWY_DYNAMIC_DISPATCH(AddRunWelfordImpl)(a, f, p, step, count, mask, alpha);
 }
 
 void AddRun(ExactSums& a, const SampleFilter& f, const uint8_t* p, size_t step, uint32_t count, const uint8_t* mask,
             const uint8_t* alpha) {
+    if (alpha != nullptr) AdoptRunOpaque(a, f.type, alpha, step, count);
     HWY_DYNAMIC_DISPATCH(AddRunExactImpl)(a, f, p, step, count, mask, alpha);
 }
 
 void Merge(ExactSums& into, const ExactSums& from) {
-    if (from.n == 0) return;
+    if (RaisesOpaque(from.opaque, into.opaque)) {
+        into = from;
+        return;
+    }
+    if (!SameOpaque(from.opaque, into.opaque) || from.n == 0) return;
     into.n += from.n;
     into.lo = std::min(into.lo, from.lo);
     into.hi = std::max(into.hi, from.hi);

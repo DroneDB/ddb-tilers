@@ -48,8 +48,14 @@ struct Plan {
     int bands = 1;  // bands of the image (the alpha band included when kept)
     tiff::SampleType type = tiff::SampleType::kU8;
     Transparency transparency = Transparency::kNone;
-    int alphaBand = -1;                // the alpha band (kAlpha: it masks the others; kMask: averaged with itself)
-    bool alphaMasksOverviews = false;  // kAlpha: GDAL's alpha mask rule (2 / 4 bands, 8 / 16-bit)
+    int alphaBand = -1;  // the alpha band (kAlpha: it masks the others; kMask: averaged with itself)
+    /// kAlpha: the alpha band is GDAL's mask band of the others (AlphaMaskRule: the last of 2 / 4 bands
+    /// of 8 / 16-bit samples), so a 16-bit alpha is a mask of alpha / 257
+    /// and its own overviews are resampled unmasked, as GDAL computes them. Any other alpha band (Float32,
+    /// a multispectral image's) masks the overviews all the same: GDAL would resample it as data, with a
+    /// kernel that rings at its edge (negative alphas, alphas between transparent and opaque around a
+    /// binary edge) and mixes the zeros under the transparent pixels into the opaque values beside them.
+    bool alphaIsGdalMask = false;
     std::optional<double> nodata;
     std::string nodataText;
 
@@ -84,8 +90,8 @@ struct Plan {
     bool MaskOut() const noexcept { return transparency == Transparency::kMask; }
     /// The bits of a sample of the internal mask (MaskOut())
     uint16_t MaskBits() const noexcept { return gradedMask ? 8 : 1; }
-    /// Strips carry an 8-bit mask (the 1-bit mask's values, or the alpha as GDAL's mask band).
-    bool StripMask() const noexcept { return MaskOut() || (transparency == Transparency::kAlpha && alphaMasksOverviews); }
+    /// Strips carry an 8-bit mask (the 1-bit mask's values, or the alpha band as a mask: AlphaToMask).
+    bool StripMask() const noexcept { return MaskOut() || transparency == Transparency::kAlpha; }
     size_t SampleSize() const noexcept { return tiff::SampleTypeSize(type); }
     size_t PixelBytes() const noexcept { return SampleSize() * static_cast<size_t>(bands); }
 };

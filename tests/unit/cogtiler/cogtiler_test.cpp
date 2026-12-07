@@ -22,6 +22,7 @@
 #include <limits>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <typeinfo>
@@ -33,6 +34,7 @@
 #include "cog/tiler/block_cache.h"
 #include "cog/tiler/cog_source.h"
 #include "cog/tiler/cog_tiler.h"
+#include "cog/tiler/json_lite.h"
 #include "cog/tiler/raster_io.h"
 #include "cog/tiler/stats.h"
 #include "cog/tiler/stretch.h"
@@ -456,6 +458,29 @@ TEST(CogTilerStats, CompatPassInDroneDbOrder) {
     EXPECT_EQ(o[0]->validCount, 699300u);
 }
 
+namespace {
+// Band `band` of a statistics sidecar libddb wrote, read as a reference whatever its version (ReadStatsSidecar
+// uses only the sidecars counted with the rules of now)
+std::optional<BandStatistics> ReferenceSidecar(const std::string& raster, int band) {
+    std::ifstream in(raster + ".stats.json", std::ios::binary);
+    if (!in) return std::nullopt;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const auto j = json::Parse(ss.str());
+    const json::Value* bands = j ? j->Find("bands") : nullptr;
+    const json::Value* b = bands != nullptr ? bands->Find(std::to_string(band)) : nullptr;
+    if (b == nullptr) return std::nullopt;
+    BandStatistics s;
+    s.min = b->Find("min")->num;
+    s.max = b->Find("max")->num;
+    s.mean = b->Find("mean")->num;
+    s.stdDev = b->Find("std")->num;
+    s.validCount = b->Find("valid")->u;
+    s.pixelCount = b->Find("total")->u;
+    return s;
+}
+}  // namespace
+
 TEST(CogTilerStats, CompatPassEqualsLibddbOnR5) {
     // R5 (Float32 DEM, nodata -32767) copied into a libddb-style build folder of the work tree, where
     // libddb 2.4.1 wrote its exact statistics sidecar on its first tile (parity.py). Ours must be
@@ -463,7 +488,7 @@ TEST(CogTilerStats, CompatPassEqualsLibddbOnR5) {
     const std::string r5 =
         "/mnt/data/ddb-tilers-work/prepared/cogtiler/R5/.ddb/build/"
         "159b8f07cdc8e83b8098466a497cfe4d4e9d4d79983259f25e705b5a30d55285/cog/cog.tif";
-    const auto ref = fs::exists(r5) ? ReadStatsSidecar(r5, 1, std::nullopt) : std::nullopt;
+    const auto ref = fs::exists(r5) ? ReferenceSidecar(r5, 1) : std::nullopt;
     if (!ref) GTEST_SKIP() << "R5 work copy or its libddb sidecar missing";
     const auto src = CogSource::Open(r5);
     const auto s = ComputeBandStatistics(*src, {1}, std::nullopt, ddbt::cog::stats::StatsMode::kCompat);
@@ -479,9 +504,13 @@ TEST(CogTilerStats, CompatPassEqualsLibddbOnR5) {
 // libddb 2.4.1's exact sidecars of its own builds (the baseline snapshot): Byte + mask (R1), RGBA warped
 // to JPEG + mask (R2), Byte without mask (R3), 53 x Float32 (E1), Float32 + alpha (E2). The
 // compat pass gives their bits; the exact pass the same min / max / count and a mean / std within
-// Welford's rounding drift.
+// Welford's rounding drift. Not for the data bands of E1 and E2, whose last band is a Float32 alpha of
+// 0 / 255: libddb 2.4.1 counted every pixel of them (GDAL takes no Float32 alpha as a mask), with the 0
+// under the transparent pixels; the statistics of now count the pixels of alpha 255, as many as the
+// statistics of the alpha band say there are.
 namespace {
 const char* kBaselineBuilds = "/mnt/data/ddb-tilers-work/prepared/baseline-builds/";
+
 
 struct SidecarCase {
     std::string path;
@@ -495,7 +524,7 @@ std::optional<SidecarCase> BaselineCase(const std::string& id) {
     if (!fs::exists(c.path)) return std::nullopt;
     const auto src = CogSource::Open(c.path);
     for (int b = 1; b <= src->BandCount(); ++b) {
-        const auto s = ReadStatsSidecar(c.path, b, std::nullopt);
+        const auto s = ReferenceSidecar(c.path, b);
         if (!s) return std::nullopt;
         c.bands.push_back(b);
         c.ref.push_back(*s);
@@ -523,8 +552,20 @@ TEST(CogTilerStats, CompatPassEqualsLibddbSidecars) {
         ++cases;
         const auto src = CogSource::Open(c->path);
         const auto s = ComputeBandStatistics(*src, c->bands, std::nullopt, ddbt::cog::stats::StatsMode::kCompat);
+        const bool floatAlpha = std::string(id) == "E1" || std::string(id) == "E2";
         for (size_t i = 0; i < c->bands.size(); ++i) {
             ASSERT_TRUE(s[i]) << id << " band " << c->bands[i];
+            if (floatAlpha && c->bands[i] != src->AlphaBand()) {
+                // The pixels of alpha 255: its mean times its pixels over 255 (its other pixels are 0)
+                const BandStatistics& alpha = c->ref.back();
+                ASSERT_EQ(src->AlphaBand(), c->bands.back());
+                ASSERT_EQ(alpha.min, 0);
+                ASSERT_EQ(alpha.max, 255);
+                const double opaque = alpha.mean * static_cast<double>(alpha.pixelCount) / 255.0;
+                EXPECT_EQ(s[i]->validCount, static_cast<uint64_t>(std::llround(opaque))) << id << " band " << c->bands[i];
+                EXPECT_LT(s[i]->validCount, c->ref[i].validCount) << id << " band " << c->bands[i];
+                continue;
+            }
             EXPECT_EQ(s[i]->min, c->ref[i].min) << id << " band " << c->bands[i];
             EXPECT_EQ(s[i]->max, c->ref[i].max) << id << " band " << c->bands[i];
             EXPECT_EQ(s[i]->mean, c->ref[i].mean) << id << " band " << c->bands[i];
@@ -543,9 +584,17 @@ TEST(CogTilerStats, ExactPassIsCloseToLibddbAndIndependentOfThreads) {
         "159b8f07cdc8e83b8098466a497cfe4d4e9d4d79983259f25e705b5a30d55285/cog/cog.tif";
     std::vector<SidecarCase> cases;
     for (const char* id : {"R1", "R3", "E2"})
-        if (auto c = BaselineCase(id)) cases.push_back(*c);
+        if (auto c = BaselineCase(id)) {
+            if (std::string(id) == "E2") {
+                // The alpha band alone: libddb 2.4.1 counted every pixel of the data band
+                // (CompatPassEqualsLibddbSidecars)
+                c->bands = {2};
+                c->ref = {c->ref[1]};
+            }
+            cases.push_back(*c);
+        }
     if (fs::exists(r5)) {
-        if (auto ref = ReadStatsSidecar(r5, 1, std::nullopt)) cases.push_back({r5, {1}, {*ref}});
+        if (auto ref = ReferenceSidecar(r5, 1)) cases.push_back({r5, {1}, {*ref}});
     }
     if (cases.empty()) GTEST_SKIP() << "baseline builds missing";
     double worstMean = 0, worstStd = 0;
@@ -639,10 +688,10 @@ TEST(CogTilerStats, AnOwnPoolGivesTheSameBitsAndKeepGoingStopsThePass) {
     }
 }
 
-TEST(CogTilerStats, AnEightBitMaskLeavesOutItsZeros) {
+TEST(CogTilerStats, AnEightBitMaskKeepsOnlyItsOpaquePixels) {
     // An internal mask of 8 bits a pixel (a graded one, which GDAL reads as it is): the statistics
-    // leave out the pixels where it is 0 and keep every other, as GDAL's do, in both passes. Read as
-    // packed bits, its bytes left the wrong pixels out.
+    // keep only the pixels where it is 255, the pixels the raster shows fully opaque, in both passes
+    // (GDAL's keep every pixel above 0). Read as packed bits, its bytes left the wrong pixels out.
     TempDir dir;
     const fs::path tif = dir.path() / "graded.tif";
     namespace syn = ddbt::cog::tiler::testing;
@@ -658,7 +707,7 @@ TEST(CogTilerStats, AnEightBitMaskLeavesOutItsZeros) {
     uint64_t n = 0;
     for (uint32_t y = 0; y < spec.height; ++y)
         for (uint32_t x = 0; x < spec.width; ++x) {
-            if (alpha(x) == 0) continue;
+            if (alpha(x) != 255) continue;
             const double v = spec.value(0, x, y);
             mn = std::min(mn, v);
             mx = std::max(mx, v);
@@ -673,6 +722,84 @@ TEST(CogTilerStats, AnEightBitMaskLeavesOutItsZeros) {
         EXPECT_EQ(st[0]->min, mn);
         EXPECT_EQ(st[0]->max, mx);
         EXPECT_NEAR(st[0]->mean, sum / static_cast<double>(n), 1e-9);
+    }
+}
+
+// An alpha band of any type and band count hides from the statistics of the other bands every pixel it
+// does not show fully opaque: the Float32 alpha of a multispectral orthophoto (6 bands and an alpha, which
+// GDAL's mask rule, the last of 2 or 4 bands of 8 or 16-bit samples, does not take as a mask: its
+// transparent pixels, with 0 under them, counted), with an edge of negative and partly transparent alphas
+// as a cubic kernel leaves them, and the 16-bit alpha of 0 / 255 that ODM writes (which GDAL's alpha / 257
+// took as transparent everywhere, so no pixel had a value). The alpha band itself counts every pixel.
+TEST(CogTilerStats, AnAlphaBandOfAnyTypeCountsOnlyItsOpaquePixels) {
+    TempDir dir;
+    namespace syn = ddbt::cog::tiler::testing;
+    for (const bool sixteen : {false, true}) {
+        SCOPED_TRACE(sixteen ? "UInt16 RGBA" : "Float32 multispectral");
+        const int bands = sixteen ? 4 : 7;
+        const auto alpha = [sixteen](uint32_t x, uint32_t y) -> double {
+            const uint32_t d = x + y;
+            if (d < 300) return 0;
+            if (d < 302) return sixteen ? 100 : -20;
+            if (d < 304) return sixteen ? 200 : 128.5;
+            return 255;
+        };
+        const auto value = [sixteen, alpha](int b, uint32_t x, uint32_t y) -> double {
+            const double a = alpha(x, y);
+            const double v = sixteen ? 1000.0 + 100.0 * b + static_cast<double>((x * 7 + y * 13 + static_cast<uint32_t>(b) * 5) % 11)
+                                     : static_cast<double>(static_cast<float>(0.1 + 0.1 * b + 0.01 * ((x * 7 + y * 13 + static_cast<uint32_t>(b) * 5) % 11)));
+            // 0 under the transparent pixels (as ODM writes them), the value averaged with them at the edge
+            return a == 255 ? v : a == 0 ? 0 : (sixteen ? std::floor(v / 2) : static_cast<double>(static_cast<float>(v / 2)));
+        };
+        syn::SynthSpec spec = syn::Spec(600, bands, sixteen ? 2 : 4);
+        spec.height = 400;
+        spec.tile = 128;
+        spec.extraSamples = std::vector<uint16_t>(static_cast<size_t>(bands - 1), 0);
+        spec.extraSamples.back() = 2;  // unassociated alpha
+        if (sixteen) {
+            spec.sampleFormat = 1;
+            spec.raw = [&](int b, uint32_t x, uint32_t y) {
+                return static_cast<uint64_t>(b == bands - 1 ? alpha(x, y) : value(b, x, y));
+            };
+        } else {
+            spec.value = [&](int b, uint32_t x, uint32_t y) {
+                return static_cast<float>(b == bands - 1 ? alpha(x, y) : value(b, x, y));
+            };
+        }
+        const fs::path tif = dir.path() / (sixteen ? "rgba16.tif" : "multispectral.tif");
+        syn::WriteSynth(tif, spec);
+        const auto src = CogSource::Open(tif.string());
+        ASSERT_EQ(src->AlphaBand(), bands);
+        std::vector<int> all;
+        for (int b = 1; b <= bands; ++b) all.push_back(b);
+        for (const auto mode : {ddbt::cog::stats::StatsMode::kExact, ddbt::cog::stats::StatsMode::kCompat}) {
+            SCOPED_TRACE(static_cast<int>(mode));
+            const auto st = ComputeBandStatistics(*src, all, std::nullopt, mode);
+            for (int b = 0; b < bands - 1; ++b) {
+                double mn = 1e300, mx = -1e300, sum = 0;
+                uint64_t n = 0;
+                for (uint32_t y = 0; y < spec.height; ++y)
+                    for (uint32_t x = 0; x < spec.width; ++x) {
+                        if (alpha(x, y) != 255) continue;
+                        const double v = value(b, x, y);
+                        mn = std::min(mn, v);
+                        mx = std::max(mx, v);
+                        sum += v;
+                        ++n;
+                    }
+                ASSERT_TRUE(st[static_cast<size_t>(b)]) << "band " << b + 1;
+                const BandStatistics& s = *st[static_cast<size_t>(b)];
+                EXPECT_EQ(s.validCount, n) << "band " << b + 1;
+                EXPECT_LT(s.validCount, s.pixelCount) << "band " << b + 1;
+                EXPECT_EQ(s.min, mn) << "band " << b + 1;
+                EXPECT_EQ(s.max, mx) << "band " << b + 1;
+                EXPECT_NEAR(s.mean, sum / static_cast<double>(n), 1e-9 * std::abs(mx)) << "band " << b + 1;
+            }
+            ASSERT_TRUE(st.back());
+            EXPECT_EQ(st.back()->validCount, st.back()->pixelCount) << "the alpha band counts every pixel";
+            EXPECT_EQ(st.back()->min, sixteen ? 0 : -20);
+            EXPECT_EQ(st.back()->max, 255);
+        }
     }
 }
 
@@ -702,7 +829,7 @@ TEST(CogTilerStats, SidecarRules) {
         fs::last_write_time(side, fs::last_write_time(raster) + std::chrono::seconds(5));
     };
     write(R"({"bands": {"1": {"min": 1.5, "max": 2.5, "mean": 2, "std": 0.25, "valid": 7, "total": 9}},
-              "overrides": {"0": {"1": {"min": 3, "max": 4, "mean": 3.5, "std": 0.5}}}, "exact": true, "version": 2})");
+              "overrides": {"0": {"1": {"min": 3, "max": 4, "mean": 3.5, "std": 0.5}}}, "exact": true, "version": 3})");
     auto s = ReadStatsSidecar(raster.string(), 1, std::nullopt);
     ASSERT_TRUE(s);
     EXPECT_EQ(s->min, 1.5);
@@ -711,11 +838,16 @@ TEST(CogTilerStats, SidecarRules) {
     ASSERT_TRUE(ReadStatsSidecar(raster.string(), 1, 0.0));
     EXPECT_EQ(ReadStatsSidecar(raster.string(), 1, 0.0)->max, 4);
     EXPECT_FALSE(ReadStatsSidecar(raster.string(), 1, 1.0));
+    // Counted with the rules before (version 2: an alpha hid a pixel only under GDAL's mask rule, and only
+    // where it was 0): ignored, so the statistics are computed again.
+    write(R"({"bands": {"1": {"min": 1.5, "max": 2.5, "mean": 2, "std": 0.25, "valid": 9, "total": 9}},
+              "exact": true, "version": 2})");
+    EXPECT_FALSE(ReadStatsSidecar(raster.string(), 1, std::nullopt));
     // Not exact (a build of before version 2): ignored.
     write(R"({"bands": {"1": {"min": 1, "max": 2, "mean": 1.5, "std": 0.5}}})");
     EXPECT_FALSE(ReadStatsSidecar(raster.string(), 1, std::nullopt));
     // Older than the raster: ignored.
-    write(R"({"bands": {"1": {"min": 1, "max": 2, "mean": 1.5, "std": 0.5}}, "exact": true})");
+    write(R"({"bands": {"1": {"min": 1, "max": 2, "mean": 1.5, "std": 0.5}}, "exact": true, "version": 3})");
     fs::last_write_time(side, fs::last_write_time(raster) - std::chrono::seconds(5));
     EXPECT_FALSE(ReadStatsSidecar(raster.string(), 1, std::nullopt));
     EXPECT_EQ(NodataKey(std::nullopt), "");

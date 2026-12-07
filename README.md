@@ -11,7 +11,7 @@ less memory, and output that does not depend on the number of threads. The outpu
 DroneDB's: the same COG grid, codecs and statistics sidecar, the same tile coordinates and
 pixels, so a tile server can switch between the two and compare them.
 
-Status: version 0.15.0, under active development. The C API is not stable yet.
+Status: version 0.16.0, under active development. The C API is not stable yet.
 
 ## What it does
 
@@ -27,7 +27,10 @@ compressed in parallel and written in order, and each overview row is computed a
 rows it reads exist. Every source block is decoded once. Details:
 
 - Grid and resampling as DroneDB's COG build: GDAL's suggested warp output, `UPPER` zoom
-  strategy, bilinear warp, cubic overviews (mask-aware).
+  strategy, bilinear warp, cubic overviews (mask-aware). An alpha band of any type and band count
+  masks the overviews of the other bands and is resampled as a mask, so a transparent and opaque
+  alpha stays so at every level (GDAL masks them only with the alpha of 2 or 4 bands of 8 or 16
+  bits; it resamples any other alpha band as data).
 - JPEG quality 75 YCbCr for 8-bit RGB(A) without nodata (the alpha as a 1-bit mask), else LZW
   (default), DEFLATE or ZSTD with a predictor.
 - A graded alpha (values between transparent and opaque: a feathered edge, a semi-transparent
@@ -37,7 +40,11 @@ rows it reads exist. Every source block is decoded once. Details:
 - Fully transparent tiles are not written (sparse COG); classic TIFF unless the file is larger
   than 4 GiB.
 - Exact statistics are accumulated during the pass (no second read); on request
-  (`sourceStatistics`) those of the input's own pixels too, counted as the pass reads them.
+  (`sourceStatistics`) those of the input's own pixels too, counted as the pass reads them. They
+  count only the pixels the raster shows fully opaque: with an alpha band of any type, those whose
+  alpha is its opaque value (`ddbtAlphaOpaqueValue`: the all-ones value that holds the largest
+  alpha, 255 for an alpha of 0 .. 255 in any sample type), else those whose per-dataset mask is 255.
+  A statistics file of an earlier `version` than `DDBT_STATISTICS_VERSION` is not used.
 - The output appears atomically (a temporary file, then a rename).
 
 **COG tiler.** One shared, immutable reader per file and a decoded-block cache with one byte

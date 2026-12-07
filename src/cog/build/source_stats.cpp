@@ -37,14 +37,13 @@ SourceStatistics::SourceStatistics(std::shared_ptr<const RasterSource> inner) : 
     convert_ = in.Complex() || type != in.Type();
     bands_ = in.Complex() ? in.Bands() / 2 : in.Bands();
     const std::optional<double> nodata = in.NoData();
-    // GDAL's mask of a band: the per-dataset mask, else (without NoData) the alpha band
-    const bool alpha = !in.HasMask() && !nodata && !in.Complex() && AlphaMaskRule(in.Bands(), in.AlphaBand(), in.Type());
+    // The alpha band of any type hides the pixels that are not fully opaque, else the per-dataset mask
+    // (stats::MaskOfBand); a complex raster has no alpha band
+    const bool alpha = !in.Complex() && in.AlphaBand() >= 0;
     alphaBand_ = alpha ? in.AlphaBand() : -1;
     for (int b = 0; b < bands_; ++b) {
         filters_.push_back(stats::SampleFilter{type, nodata.has_value(), nodata.value_or(0)});
-        masks_.push_back(in.HasMask()                  ? StatsMaskKind::kMask
-                         : alpha && b != alphaBand_ ? StatsMaskKind::kAlphaBand
-                                                     : StatsMaskKind::kNone);
+        masks_.push_back(stats::MaskOfBand(b == alphaBand_, alpha, in.HasMask()));
     }
     claimed_ = std::make_unique<std::atomic<uint8_t>[]>(blocks_);
     sums_.resize(blocks_ * static_cast<size_t>(bands_));

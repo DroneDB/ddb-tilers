@@ -13,6 +13,7 @@
 #ifndef DDBT_H
 #define DDBT_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -193,12 +194,13 @@ typedef void (*ddbtProgressCallback)(double fraction, const char *phase, void *u
  * grid, nearest neighbour) instead of the EPSG:3857 COG, "outScale" resamples the photo first.
  * "sourceStatistics": "<path>" writes there the exact statistics of the pixels of the input (not of
  * the COG: before the warp, the resampling and the encoding), counted in the build pass as it reads
- * them (no other read of the input), in the schema of the sidecar "<output>.stats.json" (version 2,
- * "exact": true, "bands": {"<b>": {min, max, mean, std, valid, total}}; a band without a pixel with
- * a value left out). Their rules are those of ddbtRasterStatistics on the input: a pixel has no
- * value when it is not finite, at the NoData value, 0 in the per-dataset mask, or (without NoData
- * nor mask) 0 in the alpha band of a 2- or 4-band 8 / 16-bit raster; a complex band is measured by
- * its magnitude; the values are raw (no scale or offset); the alpha band has statistics too. For a
+ * them (no other read of the input), in the schema of the sidecar "<output>.stats.json" (version
+ * DDBT_STATISTICS_VERSION, "exact": true, "bands": {"<b>": {min, max, mean, std, valid, total}}; a band
+ * without a pixel with a value left out). Their rules are those of ddbtRasterStatistics on the input: a
+ * pixel has no value when it is not finite, at the NoData value, or not fully opaque (its alpha not the
+ * opaque value of the alpha band, ddbtAlphaOpaqueValue; without an alpha band its per-dataset mask not
+ * 255); a complex band is measured by its magnitude; the values are raw (no scale or offset); the alpha
+ * band has statistics too. For a
  * photo they are those of the file, before "outScale". Without the option nothing is counted.
  * The other options are listed in src/api/build_api.cpp.
  * @param inputPath source raster
@@ -319,6 +321,32 @@ DDBT_API ddbtErr ddbtRasterReadLevel(const ddbtRaster *raster, int level, int x,
                                      const int *bands, int bandCount, ddbtSampleType type, void *out,
                                      uint8_t *mask);
 
+/** The version of the statistics files ddbt and its host write (the sidecar "<raster>.stats.json" and the
+ * "sourceStatistics" file of ddbtBuildCog: "version": n). A file of an earlier version was counted with
+ * other rules (version 2: an alpha band hid the pixels only when it was GDAL's mask of the other bands, the
+ * last of 2 or 4 bands of 8 or 16-bit samples, and only where it was 0) and is not used: the statistics
+ * are computed again. */
+#define DDBT_STATISTICS_VERSION 3
+
+/** The rule of the pixels the statistics count (ddbtRasterStatistics, the statistics files of
+ * ddbtBuildCog), for a raster with an alpha band of any type: a pixel counts only when the raster shows
+ * it fully opaque, its alpha equal to the opaque value of the band. That value is the all-ones value
+ * 2^n - 1 that holds the largest alpha sample `maximum` of the raster: 255 for an alpha of 0 .. 255 in
+ * 8-bit, 16-bit or floating-point samples, 65535 for a 16-bit alpha of 0 .. 65535, 1 for a
+ * floating-point alpha of 0 .. 1. NAN when `maximum` is not above 0 (no pixel is opaque).
+ * Without an alpha band (and for the alpha band itself) a per-dataset mask decides the same way: a
+ * pixel counts only where it is 255. */
+static inline double ddbtAlphaOpaqueValue(double maximum)
+{
+    if (!(maximum > 0.0))
+        return NAN;
+    const double top = ceil(maximum);
+    double opaque = 1.0;
+    while (opaque < top)
+        opaque = opaque * 2.0 + 1.0;
+    return opaque;
+}
+
 /** Called by ddbtRasterStatistics on the calling thread before the pass, between its chunks of blocks
  * and at its end, with the fraction done (0 to 1). Returns 0 to go on, anything else to stop the pass
  * (which then fails with DDBT_ERR_CANCELED). */
@@ -327,8 +355,9 @@ typedef int (*ddbtKeepGoingCallback)(double fraction, void *userData);
 /** The exact statistics of bands of a raster: one pass over every pixel of the full resolution (no
  * overview, no sample), all the bands asked in the same decode, the blocks decoded and summed on
  * several threads. The pixels without a value are left out: the NoData value of the band (or the
- * override, compared in the precision of the samples), non-finite samples, a zero in the per-dataset
- * mask or the alpha band. The arithmetic is the one the statistics sidecar of ddbtBuildCog uses
+ * override, compared in the precision of the samples), non-finite samples, and the pixels that are not
+ * fully opaque (ddbtAlphaOpaqueValue: an alpha band of any type, for every band but itself; else a
+ * per-dataset mask that is not 255). The arithmetic is the one the statistics sidecar of ddbtBuildCog uses
  * (DDBT_STATS_MODE), so the result does not depend on the number of threads; for integer samples it
  * equals the sidecar of the build. Nothing is kept in memory or written.
  * optionsJson (all optional): {"bands": [1-based band, ...] (default every band), "nodata": a number,

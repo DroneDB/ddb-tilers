@@ -130,24 +130,6 @@ int MaxBands() {
     return CogSource::kDefaultMaxBands;
 }
 
-std::optional<PixelType> PixelTypeOf(tiff::SampleType t) {
-    switch (t) {
-        case tiff::SampleType::kU8: return PixelType::kU8;
-        case tiff::SampleType::kI8: return PixelType::kI8;
-        case tiff::SampleType::kU16: return PixelType::kU16;
-        case tiff::SampleType::kI16: return PixelType::kI16;
-        case tiff::SampleType::kU32: return PixelType::kU32;
-        case tiff::SampleType::kI32: return PixelType::kI32;
-        case tiff::SampleType::kF32: return PixelType::kF32;
-        case tiff::SampleType::kF64: return PixelType::kF64;
-        case tiff::SampleType::kF16: return PixelType::kF16;
-        case tiff::SampleType::kI64: return PixelType::kI64;
-        case tiff::SampleType::kU64: return PixelType::kU64;
-        case tiff::SampleType::kBit1: return PixelType::kU8;  // GDAL reads 1-bit samples as bytes 0 and 1
-        default: return std::nullopt;
-    }
-}
-
 // The registry ------------------------------------------------------------------------------
 //
 // Requests look their path up as they spell it (no canonicalisation on the hot path: one stat()
@@ -232,6 +214,24 @@ std::optional<double> GdalNodataOf(std::optional<double> nodata, PixelType type)
 }
 
 }  // namespace
+
+std::optional<PixelType> PixelTypeOf(tiff::SampleType t) {
+    switch (t) {
+        case tiff::SampleType::kU8: return PixelType::kU8;
+        case tiff::SampleType::kI8: return PixelType::kI8;
+        case tiff::SampleType::kU16: return PixelType::kU16;
+        case tiff::SampleType::kI16: return PixelType::kI16;
+        case tiff::SampleType::kU32: return PixelType::kU32;
+        case tiff::SampleType::kI32: return PixelType::kI32;
+        case tiff::SampleType::kF32: return PixelType::kF32;
+        case tiff::SampleType::kF64: return PixelType::kF64;
+        case tiff::SampleType::kF16: return PixelType::kF16;
+        case tiff::SampleType::kI64: return PixelType::kI64;
+        case tiff::SampleType::kU64: return PixelType::kU64;
+        case tiff::SampleType::kBit1: return PixelType::kU8;  // GDAL reads 1-bit samples as bytes 0 and 1
+        default: return std::nullopt;
+    }
+}
 
 std::optional<FileIdentity> IdentifyFile(const std::string& path) {
     const FileState st = StatFile(path);

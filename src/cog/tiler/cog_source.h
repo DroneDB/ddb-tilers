@@ -88,6 +88,9 @@ size_t PixelTypeSize(PixelType t) noexcept;
 bool PixelTypeIsFloat(PixelType t) noexcept;
 /// GDALGetDataTypeName: "Byte", "Int8", "UInt16", ...
 const char* PixelTypeName(PixelType t) noexcept;
+/// The pixel type GDAL reads samples of a TIFF type as (1-bit samples as bytes 0 and 1); nullopt for
+/// a type a source cannot have.
+std::optional<PixelType> PixelTypeOf(tiff::SampleType t);
 
 /// What a source is opened for. kTile: the tiler's source, which needs a georeferenced file in a CRS
 /// (and a warp model when it is not EPSG:3857). kRead: a raster a host reads pixels and metadata of

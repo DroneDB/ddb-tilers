@@ -17,6 +17,7 @@
 
 #include "../test_env.h"
 #include "cog/tiler/stats_kernel.h"
+#include "ddbt/ddbt.h"
 #include "core/simd/simd.h"
 
 namespace stats = ddbt::cog::stats;
@@ -205,21 +206,98 @@ TEST(StatsKernel, WelfordIsDroneDbsLoop) {
     EXPECT_EQ(r->max, hi);
 }
 
-TEST(StatsKernel, SixteenBitAlphaIsRescaled) {
-    // GDAL's mask of a 16-bit alpha band is alpha / 257: 256 masks the pixel, 257 does not.
-    const std::vector<uint16_t> px = {10, 256, 20, 257, 30, 0, 40, 65535};  // (value, alpha) pairs
-    const auto bytes = Bytes(px);
-    const stats::SampleFilter f{SampleType::kU16, false, 0};
-    stats::Welford w;
-    stats::ExactSums e;
-    stats::AddRun(w, f, bytes.data(), 4, 4, nullptr, bytes.data() + 2);
-    stats::AddRun(e, f, bytes.data(), 4, 4, nullptr, bytes.data() + 2);
-    EXPECT_EQ(stats::Finish(w)->valid, 2u);
-    EXPECT_EQ(stats::Finish(e)->valid, 2u);
-    EXPECT_EQ(stats::Finish(e)->mean, 30.0);
-    EXPECT_EQ(stats::Finish(w)->min, 20.0);
+// The opaque value of an alpha band is the all-ones value that holds its largest sample
+TEST(StatsKernel, TheOpaqueValueOfAnAlphaBand) {
+    EXPECT_EQ(ddbtAlphaOpaqueValue(255), 255);
+    EXPECT_EQ(ddbtAlphaOpaqueValue(254.5), 255) << "a Float32 alpha just below 255";
+    EXPECT_EQ(ddbtAlphaOpaqueValue(128), 255);
+    EXPECT_EQ(ddbtAlphaOpaqueValue(256), 511) << "an alpha above 255 is not of 0 .. 255";
+    EXPECT_EQ(ddbtAlphaOpaqueValue(65535), 65535);
+    EXPECT_EQ(ddbtAlphaOpaqueValue(1), 1) << "a floating-point alpha of 0 .. 1";
+    EXPECT_EQ(ddbtAlphaOpaqueValue(0.5), 1);
+    EXPECT_EQ(ddbtAlphaOpaqueValue(4294967295.0), 4294967295.0);
+    EXPECT_TRUE(std::isnan(ddbtAlphaOpaqueValue(0))) << "no pixel is opaque";
+    EXPECT_TRUE(std::isnan(ddbtAlphaOpaqueValue(-25)));
+    EXPECT_TRUE(std::isnan(ddbtAlphaOpaqueValue(std::numeric_limits<double>::quiet_NaN())));
+}
+
+// An alpha band of any type hides every pixel it does not show fully opaque: transparent, partly
+// transparent, the ringing of a cubic kernel below 0 or above the opaque value, NaN. A mask byte below
+// 255 hides its pixel too.
+TEST(StatsKernel, OnlyTheFullyOpaquePixelsHaveAValue) {
+    // (value, alpha) pairs: an ODM 16-bit alpha of 0 / 255, which GDAL's rule (alpha / 257) took as
+    // transparent everywhere
+    const std::vector<uint16_t> u16 = {10, 255, 20, 0, 30, 128, 40, 255};
+    const stats::SampleFilter f16{SampleType::kU16, false, 0};
+    // A Float32 alpha with the edge of a cubic overview: -25, 128.5, 279 is not 255
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const std::vector<float> f32 = {0.5f, 255, 0.0f, 0, 0.7f, -25, 0.3f, 128.5f, 0.9f, 255, 0.1f, nan, 0.2f, 254.9f};
+    const stats::SampleFilter fF{SampleType::kF32, false, 0};
+    const auto b16 = Bytes(u16), bF = Bytes(f32);
+    stats::Welford w16, wF;
+    stats::ExactSums e16, eF;
+    stats::AddRun(w16, f16, b16.data(), 4, 4, nullptr, b16.data() + 2);
+    stats::AddRun(e16, f16, b16.data(), 4, 4, nullptr, b16.data() + 2);
+    stats::AddRun(wF, fF, bF.data(), 8, 7, nullptr, bF.data() + 4);
+    stats::AddRun(eF, fF, bF.data(), 8, 7, nullptr, bF.data() + 4);
+    for (const auto& r : {stats::Finish(w16), stats::Finish(e16)}) {
+        ASSERT_TRUE(r);
+        EXPECT_EQ(r->valid, 2u);
+        EXPECT_EQ(r->mean, 25.0);
+        EXPECT_EQ(r->min, 10.0);
+        EXPECT_EQ(r->max, 40.0);
+    }
+    for (const auto& r : {stats::Finish(wF), stats::Finish(eF)}) {
+        ASSERT_TRUE(r);
+        EXPECT_EQ(r->valid, 2u);
+        EXPECT_EQ(r->min, static_cast<double>(0.5f));
+        EXPECT_EQ(r->max, static_cast<double>(0.9f));
+    }
+    // A mask of 8 bits: only 255 is fully opaque
+    const std::vector<uint8_t> values = {1, 2, 3, 4};
+    const std::vector<uint8_t> mask = {255, 128, 0, 255};
+    stats::ExactSums m;
+    stats::AddRun(m, stats::SampleFilter{SampleType::kU8, false, 0}, values.data(), 1, 4, mask.data(), nullptr);
+    EXPECT_EQ(stats::Finish(m)->valid, 2u);
+    EXPECT_EQ(stats::Finish(m)->mean, 2.5);
     EXPECT_FALSE(stats::Finish(stats::ExactSums{}));
     EXPECT_FALSE(stats::Finish(stats::Welford{}));
+}
+
+// The opaque value is that of the largest alpha of the whole raster, whatever the order of the runs and
+// chunks: a run whose alpha is larger starts the accumulation again, a chunk of a larger opaque value
+// replaces the others, and a raster whose largest alpha is not an opaque value has no pixel with a value.
+TEST(StatsKernel, TheOpaqueValueIsThatOfTheWholeRaster) {
+    // A run of an alpha of 0 .. 1 (as if the raster were a Float32 alpha of 0 .. 1), then a run of 0 .. 255
+    const std::vector<float> low = {1, 1, 2, 1, 3, 0};
+    const std::vector<float> high = {4, 255, 5, 1, 6, 255};
+    const stats::SampleFilter f{SampleType::kF32, false, 0};
+    const auto bl = Bytes(low), bh = Bytes(high);
+    for (const bool lowFirst : {true, false}) {
+        stats::Welford w;
+        stats::ExactSums e, a, b;
+        const auto& first = lowFirst ? bl : bh;
+        const auto& second = lowFirst ? bh : bl;
+        for (const auto* run : {&first, &second}) {
+            stats::AddRun(w, f, run->data(), 8, 3, nullptr, run->data() + 4);
+            stats::AddRun(e, f, run->data(), 8, 3, nullptr, run->data() + 4);
+        }
+        stats::AddRun(a, f, first.data(), 8, 3, nullptr, first.data() + 4);
+        stats::AddRun(b, f, second.data(), 8, 3, nullptr, second.data() + 4);
+        stats::Merge(a, b);
+        for (const auto& r : {stats::Finish(w), stats::Finish(e), stats::Finish(a)}) {
+            ASSERT_TRUE(r) << lowFirst;
+            EXPECT_EQ(r->valid, 2u) << lowFirst;
+            EXPECT_EQ(r->min, 4.0) << lowFirst;
+            EXPECT_EQ(r->max, 6.0) << lowFirst;
+        }
+    }
+    // Ringing above 255 at full resolution: the opaque value is 511, which no pixel has
+    const std::vector<float> rung = {1, 255, 2, 279};
+    const auto br = Bytes(rung);
+    stats::ExactSums r;
+    stats::AddRun(r, f, br.data(), 8, 2, nullptr, br.data() + 4);
+    EXPECT_FALSE(stats::Finish(r));
 }
 
 namespace {
