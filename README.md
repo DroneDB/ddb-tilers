@@ -27,7 +27,10 @@ compressed in parallel and written in order, and each overview row is computed a
 rows it reads exist. Every source block is decoded once. Details:
 
 - Grid and resampling as DroneDB's COG build: GDAL's suggested warp output, `UPPER` zoom
-  strategy, bilinear warp, cubic overviews (mask-aware).
+  strategy, bilinear warp, cubic overviews (mask-aware). An alpha band of any type and band count
+  masks the overviews of the other bands and is resampled as a mask, so a transparent and opaque
+  alpha stays so at every level (GDAL masks them only with the alpha of 2 or 4 bands of 8 or 16
+  bits; it resamples any other alpha band as data).
 - JPEG quality 75 YCbCr for 8-bit RGB(A) without nodata (the alpha as a 1-bit mask), else LZW
   (default), DEFLATE or ZSTD with a predictor.
 - A graded alpha (values between transparent and opaque: a feathered edge, a semi-transparent

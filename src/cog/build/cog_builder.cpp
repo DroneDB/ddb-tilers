@@ -26,6 +26,8 @@
 #include "cog/pyramid/average.h"
 #include "cog/pyramid/overview.h"
 #include "cog/tiff/gdal_metadata.h"
+#include "cog/tiler/cog_source.h"
+#include "cog/tiler/raster_io.h"
 #include "cog/warp/bilinear.h"
 #include "cog/warp/warp_producer.h"
 #include "core/exec/parallel_for.h"
@@ -87,7 +89,7 @@ void SetPalette(Plan& p, const std::vector<std::array<uint8_t, 3>>& table) {
         if (p.transparency == Transparency::kNone) {
             p.transparency = Transparency::kAlpha;
             p.alphaBand = 1;
-            p.alphaMasksOverviews = AlphaMaskRule(p.bands, p.alphaBand, p.type);
+            p.alphaIsGdalMask = AlphaMaskRule(p.bands, p.alphaBand, p.type);
         }
     }
     // CreateTIFFColorTable: 256 entries for 8-bit samples, 65536 for 16-bit
@@ -192,7 +194,7 @@ Expected<Plan> OwnGridPlan(const RasterSource& src, const BuildOptions& o) {
     } else if (src.AlphaBand() >= 0) {
         p.transparency = Transparency::kAlpha;
         p.alphaBand = src.AlphaBand();
-        p.alphaMasksOverviews = AlphaMaskRule(p.bands, p.alphaBand, p.type);
+        p.alphaIsGdalMask = AlphaMaskRule(p.bands, p.alphaBand, p.type);
     }
     // GTiff's CreateCopy writes the colour table of band 1 for an image of 1 or 2 bands
     if (const auto table = src.ColorTable(); table && p.bands <= 2) SetPalette(p, *table);
@@ -432,7 +434,7 @@ Expected<Plan> HostPlan(const HostRaster& r) {
         p.transparency = Transparency::kNoData;
     } else if (alpha != interps.end()) {
         p.transparency = Transparency::kAlpha;
-        p.alphaMasksOverviews = AlphaMaskRule(p.bands, p.alphaBand, p.type);
+        p.alphaIsGdalMask = AlphaMaskRule(p.bands, p.alphaBand, p.type);
     }
     if (!r.colorTable.empty()) {
         // GTiff's colour table: band 1 of 1 or 2 samples (the second one alpha), 8 or 16 bits; the
@@ -483,7 +485,11 @@ uint32_t GtiffOverviewBlockSize(uint32_t blockSize) {
 class Pipeline {
 public:
     Pipeline(const Plan& plan, TileProducer& producer, writer::CogWriter& w, const BuildOptions& o)
-        : plan_(plan), producer_(producer), writer_(w), options_(o) {
+        : plan_(plan),
+          producer_(producer),
+          writer_(w),
+          options_(o),
+          alphaPixelType_(tiler::PixelTypeOf(plan.type).value_or(tiler::PixelType::kU8)) {
         const uint32_t B = plan.blockSize;
         levels_.push_back(MakeLevel(plan.width, plan.height, B));
         for (const auto& [w2, h2] : plan.overviews)
@@ -518,7 +524,8 @@ public:
             for (int b = 0; b < plan.bands; ++b) {
                 if (plan.MaskOut()) {
                     masks[static_cast<size_t>(b)] = StatsAccumulator::MaskKind::kMask;
-                } else if (plan.transparency == Transparency::kAlpha && plan.alphaMasksOverviews && b != plan.alphaBand) {
+                } else if (plan.transparency == Transparency::kAlpha && plan.alphaIsGdalMask &&
+                           b != plan.alphaBand) {
                     masks[static_cast<size_t>(b)] = StatsAccumulator::MaskKind::kAlphaBand;
                     alpha = plan.alphaBand;
                 }
@@ -653,14 +660,18 @@ private:
         }
     }
 
-    // The alpha band as the strip's mask (kAlpha with GDAL's alpha mask rule).
+    // The alpha band as the strip's mask (kAlpha): GDAL's mask band of an alpha band under its alpha
+    // mask rule (8-bit as is, 16-bit / 257), else the alpha a tile draws (tiler::SampleToByte: rounded
+    // and clamped, so a Float32 alpha of 0 .. 255 is its byte and a negative or NaN one is transparent).
     void AlphaToMask(Strip& s, uint32_t x0, uint32_t x1) const {
         const size_t ss = plan_.SampleSize();
         for (uint32_t y = 0; y < s.rows; ++y) {
             for (uint32_t x = x0; x < x1; ++x) {
                 const uint8_t* a = s.Pixel(x, y) + static_cast<size_t>(plan_.alphaBand) * ss;
                 uint8_t m;
-                if (ss == 1) {
+                if (!plan_.alphaIsGdalMask) {
+                    m = tiler::SampleToByte(alphaPixelType_, a);
+                } else if (ss == 1) {
                     m = *a;
                 } else {
                     uint16_t v;
@@ -833,8 +844,7 @@ private:
             }
             P.childNextY = chunkEnd;
             if (chunkEnd == child.y0 + child.rows) {
-                if (plan_.transparency == Transparency::kAlpha && plan_.alphaMasksOverviews)
-                    AlphaToMask(child, 0, child.width);
+                if (plan_.transparency == Transparency::kAlpha) AlphaToMask(child, 0, child.width);
                 std::shared_ptr<Strip> done = std::move(P.child);
                 P.child.reset();
                 AddStrip(k + 1, done, g);
@@ -1150,10 +1160,12 @@ private:
             spec.mask = pyramid::MaskMode::kNoData;
             pyramid::Downsample(spec, win.data(), sww * pb, cb, rb, ww, wh, nullptr, colTaps, rowTaps, dw, dh, dst, dstStride);
         } else if (hasMask && plan_.transparency == Transparency::kAlpha) {
-            // Colour bands with the alpha as their mask, the alpha band with an all-valid one (its
-            // own mask band in GDAL): one band at a time.
+            // Colour bands with the alpha as their mask, one band at a time; the alpha band with an
+            // all-valid one under GDAL's alpha mask rule (its own mask band in GDAL), else with itself as
+            // its mask, as the next level of a mask is computed (DownsampleMask): a transparent and
+            // opaque alpha stays transparent and opaque, transparent where the other bands have no value.
             spec.mask = pyramid::MaskMode::kExternal;
-            ones.assign(sww * swh, 255);
+            if (plan_.alphaIsGdalMask) ones.assign(sww * swh, 255);
             pyramid::DownsampleSpec one = spec;
             one.bands = 1;
             const size_t ss = plan_.SampleSize();
@@ -1163,8 +1175,9 @@ private:
                 for (size_t i = 0; i < sww * swh; ++i)
                     std::memcpy(bandWin.data() + i * ss, win.data() + i * pb + static_cast<size_t>(b) * ss, ss);
                 bandDst.resize(static_cast<size_t>(dw) * static_cast<size_t>(dh) * ss);
+                const bool unmasked = b == plan_.alphaBand && plan_.alphaIsGdalMask;
                 pyramid::Downsample(one, bandWin.data(), sww * ss, cb, rb, ww, wh,
-                                    b == plan_.alphaBand ? ones.data() : wmask.data(), colTaps, rowTaps, dw, dh,
+                                    unmasked ? ones.data() : wmask.data(), colTaps, rowTaps, dw, dh,
                                     bandDst.data(), static_cast<size_t>(dw) * ss);
                 for (int y = 0; y < dh; ++y)
                     for (int x = 0; x < dw; ++x)
@@ -1268,7 +1281,7 @@ private:
                 stoppedForGradedMask_ = true;
                 break;
             }
-            if (plan_.transparency == Transparency::kAlpha && plan_.alphaMasksOverviews) AlphaToMask(*strip, 0, strip->width);
+            if (plan_.transparency == Transparency::kAlpha) AlphaToMask(*strip, 0, strip->width);
             RowJob job;
             job.row = r;
             job.strip = strip;
@@ -1326,6 +1339,7 @@ private:
     TileProducer& producer_;
     writer::CogWriter& writer_;
     const BuildOptions& options_;
+    tiler::PixelType alphaPixelType_;  // the samples of the alpha band, as a tile reads them (AlphaToMask)
     std::vector<Level> levels_;
     std::unique_ptr<StatsAccumulator> stats_;
     bool jpegStats_ = false;

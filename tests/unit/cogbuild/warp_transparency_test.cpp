@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <fstream>
 #include <optional>
@@ -364,6 +366,102 @@ TEST(WarpTransparency, AnEightBitMaskIsKeptWhenItsCogIsEncodedAgain) {
     ASSERT_EQ(a.mask.size(), b.mask.size());
     EXPECT_TRUE(a.mask == b.mask);
     EXPECT_GT(GradesOf(b.mask).values, 250u);
+}
+
+// A source of 5 bands and an alpha band that GDAL does not take as the mask of the others (its rule
+// is the last of 2 or 4 bands of 8 or 16-bit samples): the samples `bytes` wide (1: Byte, 2: UInt16,
+// 4: Float32), each data band b at BandValue(bytes, b), the alpha 0 below a diagonal and 255 above it.
+double BandValue(int bytes, int b) {
+    if (bytes == 4) return static_cast<double>(static_cast<float>(0.25 + 0.1 * b));
+    return bytes == 2 ? 1000 + 100 * b : 60 + 20 * b;
+}
+
+syn::SynthSpec MultispectralSource(int bytes) {
+    syn::SynthSpec s = syn::Spec(1200, 6, bytes == 2 ? 2 : bytes);
+    s.height = 800;
+    s.tile = 256;
+    s.extraSamples = {0, 0, 0, 0, 2};  // the last one unassociated alpha
+    const auto value = [bytes](int b, uint32_t x, uint32_t y) -> double {
+        if (b == 5) return x + y < 500 ? 0.0 : 255.0;
+        return BandValue(bytes, b);
+    };
+    if (bytes == 2) {
+        s.sampleFormat = 1;
+        s.raw = [value](int b, uint32_t x, uint32_t y) { return static_cast<uint64_t>(value(b, x, y)); };
+    } else {
+        s.value = [value](int b, uint32_t x, uint32_t y) { return static_cast<float>(value(b, x, y)); };
+    }
+    return s;
+}
+
+// Sample i of a band read as `bytes`-wide samples (MultispectralSource's types)
+double SampleOf(const std::vector<uint8_t>& band, size_t i, int bytes) {
+    if (bytes == 1) return band[i];
+    if (bytes == 2) {
+        uint16_t v;
+        std::memcpy(&v, band.data() + i * 2, 2);
+        return v;
+    }
+    float v;
+    std::memcpy(&v, band.data() + i * 4, 4);
+    return v;
+}
+
+// An alpha band masks the overviews whatever its type and the band count: the other bands are resampled
+// from their opaque pixels alone and the alpha band with itself as its mask, so a transparent and opaque
+// alpha stays transparent and opaque at every level (resampled as data, a Float32 alpha rang below 0 and
+// above 255 along its edge), and an opaque pixel has the values of the source, not an average with the
+// zeros under the transparent pixels beside it (which made a vegetation index of the overviews near 0
+// along the footprint of a multispectral orthophoto).
+TEST(WarpTransparency, AnAlphaBandOfAnyTypeMasksTheOverviews) {
+    TempDir dir;
+    for (const int bytes : {4, 2, 1}) {
+        SCOPED_TRACE("sample bytes " + std::to_string(bytes));
+        const std::string in = dir.File("ms" + std::to_string(bytes) + ".tif");
+        const std::string out = dir.File("ms" + std::to_string(bytes) + "-cog.tif");
+        syn::WriteSynth(in, MultispectralSource(bytes));
+        BuildReport rep;
+        const Status st = BuildCog(in, out, {}, &rep);
+        ASSERT_TRUE(st.ok()) << st.message();
+        EXPECT_EQ(rep.transparency, "alpha");
+        ASSERT_EQ(rep.bands, 6);
+        auto r = tiff::TiffReader::Open(out);
+        ASSERT_TRUE(r.ok()) << r.status().message();
+        const tiff::TiffReader& rd = **r;
+        std::vector<uint32_t> levels = {rd.MainImage()};
+        for (const uint32_t o : rd.Overviews()) levels.push_back(o);
+        ASSERT_GT(levels.size(), 2u) << "too few overviews";
+        for (size_t l = 0; l < levels.size(); ++l) {
+            const tiff::IfdInfo& info = rd.Ifd(levels[l]);
+            auto w =
+                tiff::testing::ReadWindow(rd, levels[l], {0, 1, 2, 3, 4, 5}, 0, 0, info.width, info.height, 1);
+            ASSERT_TRUE(w.ok()) << w.status().message();
+            const auto& bands = *w;
+            size_t opaquePixels = 0, transparent = 0, graded = 0, mixed = 0, leftOver = 0;
+            for (size_t i = 0; i < size_t{info.width} * info.height; ++i) {
+                const double a = SampleOf(bands[5], i, bytes);
+                if (a == 0) {
+                    ++transparent;
+                    for (int b = 0; b < 5; ++b)
+                        leftOver += SampleOf(bands[static_cast<size_t>(b)], i, bytes) != 0;
+                } else if (a == 255) {
+                    ++opaquePixels;
+                    for (int b = 0; b < 5; ++b) {
+                        const double v = SampleOf(bands[static_cast<size_t>(b)], i, bytes);
+                        mixed += std::abs(v - BandValue(bytes, b)) > 1e-6 * BandValue(bytes, b);
+                    }
+                } else {
+                    ++graded;
+                }
+            }
+            SCOPED_TRACE("level " + std::to_string(l));
+            EXPECT_GT(opaquePixels, 0u);
+            EXPECT_GT(transparent, 0u);
+            EXPECT_EQ(graded, 0u) << "alpha values between transparent and opaque";
+            EXPECT_EQ(mixed, 0u) << "band values of opaque pixels that are not the source's";
+            EXPECT_EQ(leftOver, 0u) << "band values under transparent pixels";
+        }
+    }
 }
 
 }  // namespace

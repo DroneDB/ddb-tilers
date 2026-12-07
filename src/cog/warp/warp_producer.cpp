@@ -979,7 +979,7 @@ Expected<build::Plan> WarpPlan(const build::RasterSource& src, const WarpSetting
             p.transparency = Transparency::kNoData;
         } else if (spec.dstAlpha) {
             p.transparency = Transparency::kAlpha;
-            p.alphaMasksOverviews = build::AlphaMaskRule(p.bands, p.alphaBand, p.type);
+            p.alphaIsGdalMask = build::AlphaMaskRule(p.bands, p.alphaBand, p.type);
         }
     }
     return p;
