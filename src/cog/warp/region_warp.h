@@ -15,6 +15,7 @@
 
 #include "cog/tiff/tiff_reader.h"
 #include "cog/warp/warp_producer.h"
+#include "core/encode/byte_buffer.h"
 #include "core/util/status.h"
 
 namespace ddbt::cog::warp {
@@ -46,7 +47,9 @@ struct WarpedRaster {
     /// The colour table of the first band of the source, which gdalwarp gives the first band of its
     /// output: RGBA entries as GDAL reads a TIFF ColorMap (the entry of the nodata value transparent)
     std::vector<std::array<uint8_t, 4>> colorTable;
-    std::vector<uint8_t> pixels;           // band after band, rows of width samples
+    /// Band after band, rows of width samples, in a buffer of std::malloc that the C API hands to the
+    /// host as it is (ddbtWarpRaster): a warp of 8192 x 8192 pixels can be gigabytes, held once
+    encode::ByteBuffer pixels;
 };
 
 Expected<WarpedRaster> WarpRegion(const std::string& path, const RegionRequest& request);

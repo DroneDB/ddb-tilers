@@ -36,7 +36,7 @@
 
 TEST(Api, Version) {
     const std::string v = ddbtVersion();
-    EXPECT_EQ(v, "0.16.1");
+    EXPECT_EQ(v, "0.16.2");
 }
 
 TEST(Api, LastErrorIsEmptyWhenNothingFailed) {
@@ -104,7 +104,7 @@ TEST(Api, CpuInfoIsJsonWithTheDispatchTarget) {
     EXPECT_NE(s.find("\"dispatchTarget\":\""), std::string::npos) << s;
     EXPECT_NE(s.find("\"compiledTargets\":["), std::string::npos) << s;
     EXPECT_NE(s.find("\"supportedTargets\":["), std::string::npos) << s;
-    EXPECT_NE(s.find("\"version\":\"0.16.1\""), std::string::npos) << s;
+    EXPECT_NE(s.find("\"version\":\"0.16.2\""), std::string::npos) << s;
     EXPECT_EQ(ddbtCpuInfo(nullptr), DDBT_ERR_INVALIDARGS);
 }
 
@@ -1868,5 +1868,131 @@ TEST(HostApi, RasterStatisticsStopsWhenAskedAndRefusesBadArguments) {
         EXPECT_EQ(RasterStatistics(path, bad).code, DDBT_ERR_INVALIDARGS) << bad;
     char* out = nullptr;
     EXPECT_EQ(ddbtRasterStatistics(nullptr, nullptr, nullptr, nullptr, &out), DDBT_ERR_INVALIDARGS);
+    std::filesystem::remove_all(dir);
+}
+
+namespace {
+
+// A warp of `path` with `options` (ddbtWarpRaster): its report and its samples
+struct Warp {
+    ddbtErr code = DDBT_ERR_NONE;
+    json::Value info;
+    std::vector<uint8_t> samples;
+};
+
+Warp WarpRaster(const std::string& path, const std::string& options) {
+    Warp w;
+    char* info = nullptr;
+    uint8_t* samples = nullptr;
+    size_t size = 0;
+    w.code = ddbtWarpRaster(path.c_str(), options.c_str(), &info, &samples, &size);
+    if (w.code != DDBT_ERR_NONE) return w;
+    const auto v = json::Parse(info);
+    if (v) w.info = *v;
+    w.samples.assign(samples, samples + size);
+    ddbtFree(info);
+    ddbtFree(samples);
+    return w;
+}
+
+// The options of a warp of the whole synthetic raster (EPSG:3857, its extent) to width x height pixels
+std::string WholeRasterWarp(uint32_t rasterSize, uint32_t width, uint32_t height, const std::string& more = "") {
+    namespace syn = ddbt::cog::tiler::testing;
+    const double side = rasterSize * syn::kPixel;
+    char text[512];
+    std::snprintf(text, sizeof(text),
+                  R"({"targetCrs": "EPSG:3857", "extent": [%.6f, %.6f, %.6f, %.6f], "width": %u, "height": %u,)"
+                  R"( "resampling": "nearest"%s})",
+                  syn::kOriginX, syn::kOriginY - side, syn::kOriginX + side, syn::kOriginY, width, height, more.c_str());
+    return text;
+}
+
+// The peak resident memory of the process (VmHWM, KiB): Linux only, -1 elsewhere
+long PeakKib() {
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    while (std::getline(status, line))
+        if (line.rfind("VmHWM:", 0) == 0) return std::stol(line.substr(6));
+    return -1;
+}
+
+// The peak resident memory of the process (VmHWM, KiB) after it is reset to the current one: Linux only, -1 elsewhere
+long ResetPeakKib() {
+#ifdef __linux__
+    std::ofstream("/proc/self/clear_refs") << "5";
+#endif
+    return PeakKib();
+}
+
+}  // namespace
+
+// The warp of a raster onto its own grid gives its samples, band after band, in the buffer of the
+// size the report says; an output type narrower than the source's is converted
+TEST(HostApi, WarpRasterGivesTheSamplesOfTheGridBandAfterBand) {
+    namespace syn = ddbt::cog::tiler::testing;
+    const auto dir = ApiScratch("warp-raster");
+    const std::string path = (dir / "r.tif").string();
+    syn::SynthSpec spec = syn::Spec(128, 3, 4);
+    spec.tile = 64;
+    spec.value = [](int band0, uint32_t x, uint32_t y) {
+        return static_cast<float>((static_cast<uint32_t>(band0) * 50u + x + y) % 251u);
+    };
+    syn::WriteSynth(path, spec);
+
+    const Warp w = WarpRaster(path, WholeRasterWarp(128, 128, 128));
+    ASSERT_EQ(w.code, DDBT_ERR_NONE) << ddbtLastError();
+    EXPECT_EQ(Num(w.info, "width"), 128);
+    EXPECT_EQ(Num(w.info, "height"), 128);
+    EXPECT_EQ(Num(w.info, "bands"), 3);
+    ASSERT_NE(w.info.Find("type"), nullptr);
+    EXPECT_EQ(w.info.Find("type")->str, "Float32");
+    ASSERT_EQ(w.samples.size(), size_t{128} * 128 * 3 * 4);
+    for (int b = 0; b < 3; ++b)
+        for (uint32_t y = 0; y < 128; ++y)
+            for (uint32_t x = 0; x < 128; ++x) {
+                float v = 0;
+                std::memcpy(&v, w.samples.data() + ((static_cast<size_t>(b) * 128 + y) * 128 + x) * 4, 4);
+                ASSERT_EQ(v, spec.value(b, x, y)) << b << ": " << x << "," << y;
+            }
+
+    const Warp bytes = WarpRaster(path, WholeRasterWarp(128, 128, 128, R"(, "outputType": "Byte", "bands": [2])"));
+    ASSERT_EQ(bytes.code, DDBT_ERR_NONE) << ddbtLastError();
+    EXPECT_EQ(bytes.info.Find("type")->str, "Byte");
+    ASSERT_EQ(bytes.samples.size(), size_t{128} * 128);
+    for (uint32_t y = 0; y < 128; ++y)
+        for (uint32_t x = 0; x < 128; ++x)
+            ASSERT_EQ(bytes.samples[y * 128 + x], spec.value(1, x, y)) << x << "," << y;
+    std::filesystem::remove_all(dir);
+}
+
+// The samples of a warp are handed over in the buffer the warp wrote them to: a warp of 256 MiB
+// raises the peak memory of the process by about that, not twice it (a copy into the buffer of the
+// C API held the warp twice)
+TEST(HostApi, WarpRasterHoldsItsSamplesOnce) {
+    if (PeakKib() < 0) GTEST_SKIP() << "the peak memory of the process is read on Linux";
+    namespace syn = ddbt::cog::tiler::testing;
+    const auto dir = ApiScratch("warp-raster-once");
+    const std::string path = (dir / "r.tif").string();
+    syn::SynthSpec spec = syn::Spec(64, 4, 4);
+    spec.value = [](int band0, uint32_t x, uint32_t y) { return static_cast<float>(static_cast<uint32_t>(band0) + x + y); };
+    syn::WriteSynth(path, spec);
+
+    const long before = ResetPeakKib();
+    char* info = nullptr;
+    uint8_t* samples = nullptr;
+    size_t size = 0;
+    ASSERT_EQ(ddbtWarpRaster(path.c_str(), WholeRasterWarp(64, 4096, 4096).c_str(), &info, &samples, &size),
+              DDBT_ERR_NONE)
+        << ddbtLastError();
+    const long grown = PeakKib() - before;
+    const long warp = static_cast<long>(size / 1024);
+    RecordProperty("peakGrowthKiB", std::to_string(grown));
+    EXPECT_EQ(size, size_t{4096} * 4096 * 4 * 4);
+    float last = 0;
+    std::memcpy(&last, samples + size - 4, 4);
+    EXPECT_EQ(last, spec.value(3, 63, 63));
+    ddbtFree(info);
+    ddbtFree(samples);
+    EXPECT_LT(grown, warp + warp / 2) << "the peak grew by " << grown << " KiB for a warp of " << warp << " KiB";
     std::filesystem::remove_all(dir);
 }
