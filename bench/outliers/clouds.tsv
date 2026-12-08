@@ -1,0 +1,23 @@
+# name	source	kind (copc = tiled as it is, laz = built with ddbt copc build)	description
+aukerman	/mnt/data/repos/Registry/Registry.Web/registry-data/datasets/odm/909be58e-c1a2-46ca-b1d0-783f1a5ee9cc/.ddb/build/cdbd25e481bedf73f6d905cc23760978c894e513ac69ae26b50acbdfa3ea1632/copc/cloud.copc.laz	copc	ODM, park with trees
+toledo	/mnt/data/datasets/point-clouds/odm_data_toledo.laz	laz	ODM, town
+jwcate	/mnt/data/datasets/point-clouds/TO_CLASSIFY-2/jwcate.laz	laz	ODM, buildings
+bush	/mnt/data/datasets/odm-outputs/bush/odm_georeferencing/odm_georeferenced_model.laz	laz	ODM, a 35 m bush
+brighton	/mnt/data/repos/test_data/point-clouds/brighton-beach.laz	laz	ODM, beach
+lewis	/mnt/data/repos/test_data/point-clouds/lewis.laz	laz	ODM
+bellaciao	/mnt/data/datasets/odm-outputs/bella-ciao-wserggg-pSapMZLS/odm_georeferenced_model.laz	laz	ODM
+complex	/mnt/data/datasets/point-clouds/point-cloud-complex.laz	laz	photogrammetry, complex scene
+rovereto	/mnt/data/datasets/point-clouds/alessio/DJT_Rovereto_ViaHalbherr.laz	laz	street, mobile/terrestrial
+rueturu	/mnt/data/datasets/point-clouds/Rue_Turu_9.laz	laz	street
+lhd0658	/mnt/data/datasets/point-clouds/test-crash/LHD_FXX_0658_6859_PTS_O_LAMB93_IGN69.copc.laz	copc	IGN LiDAR HD, Lambert 93
+lhd0943	/mnt/data/datasets/point-clouds/laz-edge-cases/ign-lidarhd-2154/LHD_FXX_0943_6539_PTS_LAMB93_IGN69.copc.laz	copc	IGN LiDAR HD, Lambert 93
+usgs2016	/mnt/data/datasets/point-clouds/test-crash/20160402_11SMS46053676.copc.laz	copc	USGS airborne lidar
+usgs2021	/mnt/data/datasets/point-clouds/test-crash/20210126_342500e_3046000n.laz	laz	airborne lidar
+autzen	/mnt/data/datasets/point-clouds/test-crash/autzen-classified.copc.laz	copc	airborne lidar, Oregon State Plane (feet)
+ndtm	/mnt/data/datasets/point-clouds/test-crash/MDT_NorthPoint_V2.laz	laz	DTM points
+ndsm	/mnt/data/datasets/point-clouds/test-crash/MDS_NorthPoint_20240808_V2.laz	laz	DSM points
+gz2	/mnt/data/datasets/point-clouds/clouds/19GZ2.LAZ	laz	airborne lidar
+waterbury	/mnt/data/datasets/point-clouds/test-water/waterbury.laz	laz	lidar over water, sparse returns
+nonrgb	/mnt/data/repos/test_data/testdata/pointcloud/pc_no_rgb.laz	laz	no colours
+e5	/mnt/data/ddb-tilers-work/fixtures/copc/E5-pdrf8-eb.copc.laz	copc	ddb-tilers fixture, PDRF 8 with extra bytes
+jwcateodm	/mnt/data/datasets/odm-outputs/jwcate/odm_georeferencing/odm_georeferenced_model.laz	laz	ODM, jwcate (the odm_georeferenced_model with the 42 px blob)
