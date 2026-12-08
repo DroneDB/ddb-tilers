@@ -683,7 +683,9 @@ kernels::Window ReadWindow(const Cloud& cloud, const Rect& padded) {
 // The largest disc of a modern tile (SplatRasterizer::ResolveAdaptive): a point up to 65 px wide.
 // It is a number of pixels whatever the tile size, so that a tile draws what the tiles of the same
 // resolution covering it draw (a 512 px tile, its four 256 px tiles of the next zoom). Points
-// farther apart than that are zoomed in far past the density of the cloud and keep gaps.
+// farther apart than that are zoomed in far past the density of the cloud and keep gaps. A stray
+// point, far from the rest of its tile, keeps the 13-pixel disc instead of growing one (see
+// SplatRasterizer::kOutlierSpacingRatio).
 constexpr int kAdaptiveMaxRadius = 32;
 
 // The resolution that sets the depth limit of a modern tile of `res` metres per pixel: the levels

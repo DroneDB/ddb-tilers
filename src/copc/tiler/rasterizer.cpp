@@ -203,6 +203,25 @@ int SplatRasterizer::AdaptiveRadius(int kthSquared, int maxRadius) noexcept {
     return r >= maxRadius ? maxRadius : std::max(kRadius, static_cast<int>(r));
 }
 
+double SplatRasterizer::OutlierLimitSquared(int medianSquared) noexcept {
+    constexpr double kFloor = kGaplessSpacing * kGaplessSpacing;
+    return kOutlierSpacingRatio * kOutlierSpacingRatio * std::max(static_cast<double>(medianSquared), kFloor);
+}
+
+void SplatRasterizer::SumCounts() {
+    const size_t w = static_cast<size_t>(dirtyMaxX_ - dirtyMinX_ + 1) + 1;
+    const size_t h = static_cast<size_t>(dirtyMaxY_ - dirtyMinY_ + 1) + 1;
+    for (size_t y = 1; y < h; ++y) {
+        uint32_t* out = counts_.data() + y * w;
+        const uint32_t* above = out - w;
+        uint32_t inRow = 0;
+        for (size_t x = 1; x < w; ++x) {
+            inRow += out[x];
+            out[x] = above[x] + inRow;
+        }
+    }
+}
+
 void SplatRasterizer::CountAnchors() {
     const size_t w = static_cast<size_t>(dirtyMaxX_ - dirtyMinX_ + 1) + 1;
     const size_t h = static_cast<size_t>(dirtyMaxY_ - dirtyMinY_ + 1) + 1;
@@ -211,13 +230,20 @@ void SplatRasterizer::CountAnchors() {
     for (size_t y = 1; y < h; ++y) {
         const uint64_t* row = centre_.data() + (static_cast<size_t>(dirtyMinY_) + y - 1) * P + static_cast<size_t>(dirtyMinX_);
         uint32_t* out = counts_.data() + y * w;
-        const uint32_t* above = out - w;
-        uint32_t inRow = 0;
-        for (size_t x = 1; x < w; ++x) {
-            inRow += row[x - 1] != 0;
-            out[x] = above[x] + inRow;
-        }
+        for (size_t x = 1; x < w; ++x) out[x] = row[x - 1] != 0;
     }
+    SumCounts();
+}
+
+void SplatRasterizer::CountSparse(double minSquared) {
+    const size_t w = static_cast<size_t>(dirtyMaxX_ - dirtyMinX_ + 1) + 1;
+    const size_t h = static_cast<size_t>(dirtyMaxY_ - dirtyMinY_ + 1) + 1;
+    counts_.assign(w * h, 0);
+    for (const WideDisc& d : wide_) {
+        if (static_cast<double>(d.kthSquared) <= minSquared) continue;
+        counts_[(static_cast<size_t>(d.y - dirtyMinY_) + 1) * w + static_cast<size_t>(d.x - dirtyMinX_) + 1] = 1;
+    }
+    SumCounts();
 }
 
 int SplatRasterizer::AnchorsIn(int x0, int y0, int x1, int y1) const noexcept {
@@ -271,6 +297,27 @@ int SplatRasterizer::KthNeighbourSquared(int x, int y, int search) const noexcep
     return found == kNeighbours ? nearest[kNeighbours - 1] : 0;
 }
 
+void SplatRasterizer::DemoteOutliers(double limitSquared) {
+    // Anchors sparser than the tile limit may be a stray point or the sparse part of the cloud (the
+    // ground under a canopy, a lake of few returns) that the limit of a tile with a dense part
+    // takes for strays: the tile median does not tell them apart, and the same sparse part would
+    // be drawn in discs in one tile and in dots in the next. A sparse part is made of many such
+    // anchors: one with kOutlierCompany others within its own spacing is part of it, and keeps
+    // its disc. The count is over the anchors sparser than the floor of the limit (not than the
+    // limit of this tile), so that it does not change with the tile.
+    const double floorSquared = OutlierLimitSquared(0);
+    bool any = false;
+    for (const WideDisc& d : wide_) any = any || static_cast<double>(d.kthSquared) > limitSquared;
+    if (!any) return;
+    CountSparse(floorSquared);
+    for (WideDisc& d : wide_) {
+        if (static_cast<double>(d.kthSquared) <= limitSquared) continue;
+        const int reach = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(d.kthSquared))));
+        const int company = AnchorsIn(d.x - reach, d.y - reach, d.x + reach, d.y + reach) - 1;
+        if (company < kOutlierCompany) d.radius = kRadius;
+    }
+}
+
 size_t SplatRasterizer::ResolveAdaptive(uint8_t* rgba, int maxRadius) {
     const int T = tile_;
     const size_t pixels = static_cast<size_t>(T) * static_cast<size_t>(T);
@@ -292,26 +339,60 @@ size_t SplatRasterizer::ResolveAdaptive(uint8_t* rgba, int maxRadius) {
         uint64_t* out = best_.data() + static_cast<size_t>(py) * static_cast<size_t>(T);
         for (int px = x0; px <= x1; ++px) out[px] = std::max(out[px], key);
     };
+    // First pass: the distance of every anchor to its kNeighbours-th nearest, once. The anchors
+    // with a disc larger than the 13-pixel one are kept for the passes after; the anchors on the
+    // tile give the median spacing of the tile.
+    wide_.clear();
+    spacings_.clear();
+    size_t onTile = 0, dense = 0;
     for (int y = dirtyMinY_; y <= dirtyMaxY_; ++y) {
         const uint64_t* row = c + static_cast<size_t>(y) * P;
         for (int x = dirtyMinX_; x <= dirtyMaxX_; ++x) {
-            const uint64_t key = row[x];
-            if (key == 0) continue;
+            if (row[x] == 0) continue;
             // The anchor's tile pixel; a disc that cannot reach the tile is skipped unmeasured.
             const int tx = x - pad_, ty = y - pad_;
             if (tx < -maxRadius || ty < -maxRadius || tx >= T + maxRadius || ty >= T + maxRadius) continue;
+            const bool inTile = tx >= 0 && ty >= 0 && tx < T && ty < T;
+            onTile += inTile;
             // kNeighbours anchors in the 5 x 5 box around it are at most kGaplessSpacing away: the
             // 13-pixel disc, drawn already.
-            if (AnchorsIn(x - kRadius, y - kRadius, x + kRadius, y + kRadius) > kNeighbours) continue;
-            const int r = AdaptiveRadius(KthNeighbourSquared(x, y, search), maxRadius);
-            if (r == kRadius || ty + r < 0 || ty - r >= T || tx + r < 0 || tx - r >= T) continue;
-            // Row dy of the disc spans tx - w .. tx + w, the largest w with w^2 + dy^2 <= r^2.
-            int w = r;
-            for (int dy = 0; dy <= r; ++dy) {
-                while (w * w + dy * dy > r * r) --w;
-                drawRow(ty - dy, tx, w, key);
-                if (dy > 0) drawRow(ty + dy, tx, w, key);
+            if (AnchorsIn(x - kRadius, y - kRadius, x + kRadius, y + kRadius) > kNeighbours) {
+                dense += inTile;
+                continue;
             }
+            const int kth = KthNeighbourSquared(x, y, search);
+            // Fewer than kNeighbours anchors within the search: more isolated than any measured.
+            if (inTile) spacings_.push_back(kth == 0 ? INT_MAX : kth);
+            const int r = AdaptiveRadius(kth, maxRadius);
+            if (r > kRadius) wide_.push_back({x, y, kth, r});
+        }
+    }
+    // The median spacing of the tile: the anchor in the middle of the anchors of the tile in order
+    // of distance. The dense ones, all at most kGaplessSpacing, come first (never measured), so
+    // when they are half or more of the tile the median is at most that, and the limit takes its
+    // floor. A tile without anchors on it (only the padding reaches it) has no median: no outlier.
+    if (onTile > 0) {
+        const size_t middle = onTile / 2;
+        int median = 0;
+        if (middle >= dense) {
+            const auto mid = spacings_.begin() + static_cast<std::ptrdiff_t>(middle - dense);
+            std::nth_element(spacings_.begin(), mid, spacings_.end());
+            median = *mid;
+        }
+        DemoteOutliers(OutlierLimitSquared(median));
+    }
+    // Second pass: the larger discs, over the 13-pixel ones.
+    for (const WideDisc& w : wide_) {
+        const int r = w.radius;
+        const int tx = w.x - pad_, ty = w.y - pad_;
+        if (r == kRadius || ty + r < 0 || ty - r >= T || tx + r < 0 || tx - r >= T) continue;
+        const uint64_t key = c[static_cast<size_t>(w.y) * P + static_cast<size_t>(w.x)];
+        // Row dy of the disc spans tx - half .. tx + half, the largest half with half^2 + dy^2 <= r^2.
+        int half = r;
+        for (int dy = 0; dy <= r; ++dy) {
+            while (half * half + dy * dy > r * r) --half;
+            drawRow(ty - dy, tx, half, key);
+            if (dy > 0) drawRow(ty + dy, tx, half, key);
         }
     }
     size_t opaque = 0;
