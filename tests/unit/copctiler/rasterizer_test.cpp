@@ -7,10 +7,12 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -286,7 +288,11 @@ TEST(CopcTilerRasterizer, SplatEqualsTheMaximumKeyOverTheDiscAndIgnoresOrder) {
 
 // Brute force of ResolveAdaptive: the anchors are the buffer pixels holding a point (with their
 // largest key); each draws the disc dx^2 + dy^2 <= r^2 of r = AdaptiveRadius(the squared distance to
-// its kNeighbours-th nearest other anchor within AdaptiveSearch(maxRadius) along each axis).
+// its kNeighbours-th nearest other anchor within AdaptiveSearch(maxRadius) along each axis), except
+// the strays: an anchor farther than OutlierLimitSquared(the median of those distances over the anchors
+// on the tile, INT_MAX for an isolated one) that has fewer than kOutlierCompany others beyond
+// OutlierLimitSquared(0) within its own distance (only the anchors whose disc can reach the tile are
+// measured, as they are the ones the rasterizer measures) draws the 13-pixel disc.
 std::vector<uint32_t> BruteAdaptive(int T, int pad, int maxRadius, const std::vector<int>& cx,
                                     const std::vector<int>& cy, const std::vector<uint64_t>& keys) {
     const int P = T + 2 * pad;
@@ -300,15 +306,50 @@ std::vector<uint32_t> BruteAdaptive(int T, int pad, int maxRadius, const std::ve
         for (int x = 0; x < P; ++x)
             if (anchor[static_cast<size_t>(y) * static_cast<size_t>(P) + static_cast<size_t>(x)] != 0) at.push_back({x, y});
     const int search = SplatRasterizer::AdaptiveSearch(maxRadius);
-    std::vector<uint64_t> best(static_cast<size_t>(T) * static_cast<size_t>(T), 0);
-    for (const auto& [x, y] : at) {
+    const int k = SplatRasterizer::kNeighbours;
+    // The squared distance to the kNeighbours-th nearest anchor of every anchor (0: fewer found).
+    std::vector<int> kth(at.size());
+    for (size_t i = 0; i < at.size(); ++i) {
+        const auto [x, y] = at[i];
         std::vector<int> d2;
         for (const auto& [ox, oy] : at)
             if ((ox != x || oy != y) && std::abs(ox - x) <= search && std::abs(oy - y) <= search)
                 d2.push_back((ox - x) * (ox - x) + (oy - y) * (oy - y));
         std::sort(d2.begin(), d2.end());
-        const int k = SplatRasterizer::kNeighbours;
-        const int r = SplatRasterizer::AdaptiveRadius(d2.size() >= static_cast<size_t>(k) ? d2[k - 1] : 0, maxRadius);
+        kth[i] = d2.size() >= static_cast<size_t>(k) ? d2[static_cast<size_t>(k) - 1] : 0;
+    }
+    const auto onTile = [&](const std::array<int, 2>& a) {
+        return a[0] >= pad && a[1] >= pad && a[0] < pad + T && a[1] < pad + T;
+    };
+    const auto measured = [&](const std::array<int, 2>& a) {
+        return a[0] - pad >= -maxRadius && a[1] - pad >= -maxRadius && a[0] - pad < T + maxRadius &&
+               a[1] - pad < T + maxRadius;
+    };
+    // The median spacing of the anchors on the tile: the one in the middle of their distances in order.
+    std::vector<int> spacing;
+    for (size_t i = 0; i < at.size(); ++i)
+        if (onTile(at[i])) spacing.push_back(kth[i] == 0 ? INT_MAX : kth[i]);
+    std::sort(spacing.begin(), spacing.end());
+    const double limit = spacing.empty() ? std::numeric_limits<double>::infinity()
+                                         : SplatRasterizer::OutlierLimitSquared(spacing[spacing.size() / 2]);
+    const double sparse = SplatRasterizer::OutlierLimitSquared(0);
+    const auto isSparse = [&](size_t i) {
+        return measured(at[i]) && kth[i] > 0 && kth[i] > sparse &&
+               SplatRasterizer::AdaptiveRadius(kth[i], maxRadius) > SplatRasterizer::kRadius;
+    };
+    std::vector<uint64_t> best(static_cast<size_t>(T) * static_cast<size_t>(T), 0);
+    for (size_t i = 0; i < at.size(); ++i) {
+        const auto [x, y] = at[i];
+        int r = SplatRasterizer::AdaptiveRadius(kth[i], maxRadius);
+        if (!measured(at[i])) r = SplatRasterizer::kRadius;
+        if (r > SplatRasterizer::kRadius && kth[i] > limit) {
+            const int reach = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(kth[i]))));
+            int company = 0;
+            for (size_t j = 0; j < at.size(); ++j)
+                if (j != i && isSparse(j) && std::abs(at[j][0] - x) <= reach && std::abs(at[j][1] - y) <= reach)
+                    ++company;
+            if (company < SplatRasterizer::kOutlierCompany) r = SplatRasterizer::kRadius;
+        }
         const uint64_t key = anchor[static_cast<size_t>(y) * static_cast<size_t>(P) + static_cast<size_t>(x)];
         for (int dy = -r; dy <= r; ++dy)
             for (int dx = -r; dx <= r; ++dx) {
@@ -431,6 +472,207 @@ TEST(CopcTilerRasterizer, AdaptiveDiscsJoinASquareGridOfAnyPitchUpToTheLargestDi
             EXPECT_NE(rgba, disc13) << "pitch " << pitch;
         }
     }
+}
+
+// The anchors of a scene, in buffer pixels, with their keys: a block of every pixel (dense), a grid of
+// a pitch, single points.
+struct Scene {
+    std::vector<int> cx, cy;
+    std::vector<uint64_t> keys;
+    uint32_t colour = 0;
+    void Add(int x, int y, float z = 1.0f) {
+        cx.push_back(x);
+        cy.push_back(y);
+        keys.push_back(SplatKey(z, 0xFF000000u | ++colour));
+    }
+    void Block(int x0, int y0, int x1, int y1, int pitch = 1) {
+        for (int y = y0; y < y1; y += pitch)
+            for (int x = x0; x < x1; x += pitch) Add(x, y);
+    }
+    void Feed(SplatRasterizer& s, size_t from = 0, size_t to = SIZE_MAX) const {
+        for (size_t i = from; i < std::min(to, keys.size()); ++i) s.Add(cx[i], cy[i], keys[i]);
+    }
+};
+
+// The number of pixels of the tile holding `key`.
+size_t Covered(const std::vector<uint8_t>& rgba, uint64_t key) {
+    size_t n = 0;
+    for (const uint32_t p : Pixels(rgba)) n += p == static_cast<uint32_t>(key);
+    return n;
+}
+
+constexpr int kMaxRadius = 32;
+constexpr int kTile = 128;
+
+TEST(CopcTilerRasterizer, OutlierLimitIsTheRatioOfTheMedianWithTheDenseTileAsFloor) {
+    constexpr double ratio = SplatRasterizer::kOutlierSpacingRatio;
+    const double floor = SplatRasterizer::kGaplessSpacing * SplatRasterizer::kGaplessSpacing;
+    EXPECT_DOUBLE_EQ(SplatRasterizer::OutlierLimitSquared(0), ratio * ratio * floor);
+    EXPECT_DOUBLE_EQ(SplatRasterizer::OutlierLimitSquared(8), ratio * ratio * floor);  // dense tile
+    EXPECT_DOUBLE_EQ(SplatRasterizer::OutlierLimitSquared(400), ratio * ratio * 400);  // 20 px
+    EXPECT_GT(SplatRasterizer::OutlierLimitSquared(INT_MAX), 1e10);
+}
+
+TEST(CopcTilerRasterizer, AnIsolatedPointFarFromADensePatchKeepsTheBaseDisc) {
+    const int pad = SplatRasterizer::AdaptivePad(kMaxRadius);
+    Scene scene;
+    scene.Block(pad + 20, pad + 50, pad + 40, pad + 70);  // dense: the median spacing of the tile
+    scene.Add(pad + 62, pad + 60, 100.0f);                 // 22 px from the patch, above everything near
+    const uint64_t stray = scene.keys.back();
+    SplatRasterizer s;
+    s.Reset(kTile, Disc::kDisc13, pad);
+    scene.Feed(s);
+    std::vector<uint8_t> rgba(static_cast<size_t>(kTile) * kTile * 4);
+    s.ResolveAdaptive(rgba.data(), kMaxRadius);
+    EXPECT_EQ(Covered(rgba, stray), 13u) << "the stray is drawn at the base disc";
+    // The same point with company grows its disc: the radius its neighbours' distance gives.
+    SplatRasterizer t;
+    Scene twins = scene;
+    twins.Add(pad + 62, pad + 62);
+    twins.Add(pad + 64, pad + 60);
+    t.Reset(kTile, Disc::kDisc13, pad);
+    twins.Feed(t);
+    t.ResolveAdaptive(rgba.data(), kMaxRadius);
+    EXPECT_GT(Covered(rgba, stray), 13u) << "a point with company is part of a sparse area";
+}
+
+TEST(CopcTilerRasterizer, ASparseTileKeepsItsLargeDiscsAndHasNoGaps) {
+    const int pad = SplatRasterizer::AdaptivePad(kMaxRadius);
+    std::vector<uint8_t> rgba(static_cast<size_t>(kTile) * kTile * 4);
+    SplatRasterizer s;
+    for (const int pitch : {6, 12, 20, 30}) {
+        Scene scene;
+        scene.Block(pad - 40, pad - 40, pad + kTile + 40, pad + kTile + 40, pitch);
+        s.Reset(kTile, Disc::kDisc13, pad);
+        scene.Feed(s);
+        const size_t opaque = s.ResolveAdaptive(rgba.data(), kMaxRadius);
+        EXPECT_EQ(opaque, static_cast<size_t>(kTile) * kTile) << "pitch " << pitch << ": holes";
+        // None of it is an outlier: the discs are those of the radius of the pitch.
+        const auto got = Pixels(rgba);
+        const auto expect = BruteAdaptive(kTile, pad, kMaxRadius, scene.cx, scene.cy, scene.keys);
+        EXPECT_EQ(got, expect) << "pitch " << pitch;
+    }
+}
+
+TEST(CopcTilerRasterizer, ASparsePartBesideADensePartKeepsItsDiscs) {
+    // More than half of the tile is dense, so the median is that of the dense part: the sparse part
+    // is far above it and would be all strays, and is a surface the discs of which join.
+    const int pad = SplatRasterizer::AdaptivePad(kMaxRadius);
+    Scene scene;
+    scene.Block(pad, pad, pad + 70, pad + kTile);                            // dense, left
+    scene.Block(pad + 70, pad - 30, pad + kTile + 40, pad + kTile + 40, 12);  // sparse, right
+    SplatRasterizer s;
+    s.Reset(kTile, Disc::kDisc13, pad);
+    scene.Feed(s);
+    std::vector<uint8_t> rgba(static_cast<size_t>(kTile) * kTile * 4);
+    s.ResolveAdaptive(rgba.data(), kMaxRadius);
+    // Away from the seam between the two parts (a base disc against the discs of the sparse part
+    // leaves two columns of pixels, with or without outliers) the sparse part has no gap.
+    const auto px = Pixels(rgba);
+    size_t holes = 0;
+    for (size_t y = 0; y < kTile; ++y)
+        for (size_t x = 80; x < kTile; ++x) holes += px[y * kTile + x] == 0;
+    EXPECT_EQ(holes, 0u);
+    EXPECT_EQ(Pixels(rgba), BruteAdaptive(kTile, pad, kMaxRadius, scene.cx, scene.cy, scene.keys));
+}
+
+TEST(CopcTilerRasterizer, TheMedianIsOfTheAnchorsOnTheTileNotOfThePadding) {
+    // On the tile: a dense patch and a stray. In the padding: more anchors than there are on the
+    // tile, spaced 6 px apart. Their spacing, counted in the median, would take it above the
+    // limit of the stray, which is one only for the anchors of the tile it is drawn on.
+    const int pad = SplatRasterizer::AdaptivePad(kMaxRadius);
+    Scene scene;
+    scene.Block(pad + 20, pad + 54, pad + 40, pad + 74);
+    scene.Add(pad + 62, pad + 64, 100.0f);
+    const uint64_t stray = scene.keys.back();
+    const int P = kTile + 2 * pad;
+    for (int y = 0; y < P; y += 6)
+        for (int x = 0; x < P; x += 6)
+            if (x < pad || y < pad || x >= pad + kTile || y >= pad + kTile) scene.Add(x, y);
+    ASSERT_GT(scene.keys.size(), size_t{1000});
+    SplatRasterizer s;
+    s.Reset(kTile, Disc::kDisc13, pad);
+    scene.Feed(s);
+    std::vector<uint8_t> rgba(static_cast<size_t>(kTile) * kTile * 4);
+    s.ResolveAdaptive(rgba.data(), kMaxRadius);
+    EXPECT_EQ(Covered(rgba, stray), 13u);
+    EXPECT_EQ(Pixels(rgba), BruteAdaptive(kTile, pad, kMaxRadius, scene.cx, scene.cy, scene.keys));
+}
+
+TEST(CopcTilerRasterizer, OutliersAreDrawnTheSameWhateverTheOrderAndTheReuseOfTheRasterizer) {
+    const int pad = SplatRasterizer::AdaptivePad(kMaxRadius);
+    std::mt19937 rng(23);
+    Scene scene;
+    scene.Block(pad + 10, pad + 10, pad + 60, pad + 60);
+    scene.Block(pad + 80, pad + 70, pad + 150, pad + 140, 9);
+    std::uniform_int_distribution<int> pos(0, kTile + 2 * pad - 1);
+    for (int i = 0; i < 40; ++i) scene.Add(pos(rng), pos(rng), static_cast<float>(i % 7));
+    SplatRasterizer reused;
+    std::vector<uint8_t> first, rgba(static_cast<size_t>(kTile) * kTile * 4);
+    for (int round = 0; round < 4; ++round) {
+        std::vector<size_t> perm(scene.keys.size());
+        for (size_t i = 0; i < perm.size(); ++i) perm[i] = i;
+        std::shuffle(perm.begin(), perm.end(), rng);
+        // A tile of another size in between: the buffers are kept and sized again.
+        if (round == 2) {
+            reused.Reset(32, Disc::kDisc13, pad);
+            reused.Add(pad + 3, pad + 3, SplatKey(1.0f, 0xFF000001u));
+            reused.ResolveAdaptive(rgba.data(), kMaxRadius);
+        }
+        reused.Reset(kTile, Disc::kDisc13, pad);
+        for (const size_t i : perm) reused.Add(scene.cx[i], scene.cy[i], scene.keys[i]);
+        reused.ResolveAdaptive(rgba.data(), kMaxRadius);
+        if (round == 0) first = rgba;
+        ASSERT_EQ(rgba, first) << "round " << round;
+    }
+    EXPECT_EQ(Pixels(first), BruteAdaptive(kTile, pad, kMaxRadius, scene.cx, scene.cy, scene.keys));
+}
+
+TEST(CopcTilerRasterizer, TwoAdjacentTilesDrawTheDiscsOfTheTileThatCoversBothAlongTheirEdge) {
+    // One scene over two tiles side by side and the tile that covers both: a dense ground with a
+    // clearing across the edge holding strays, and a sparse part across it. The median of each tile
+    // is that of the dense ground and the strays go, the same ones in the three tiles.
+    constexpr int T = 128;
+    const int pad = SplatRasterizer::AdaptivePad(kMaxRadius);
+    const int W = 2 * T + 2 * pad;  // global buffer, in the pixels of the wide tile
+    Scene global;  // global pixel (gx, gy): tile pixel gx - pad of the wide tile
+    for (int y = 0; y < W; ++y)
+        for (int x = 0; x < W; ++x) {
+            const int tx = x - pad, ty = y - pad;
+            const bool clearing = tx > T - 25 && tx < T + 25 && ty > 10 && ty < T - 10;
+            const bool sparsePart = ty >= T - 10 && ty < T + 40 && tx > T - 50 && tx < T + 50;
+            if (!clearing && !sparsePart) global.Add(x, y, static_cast<float>((x * 7 + y * 3) % 11));
+            else if (sparsePart && (tx % 12 == 0) && (ty % 12 == 0)) global.Add(x, y);
+        }
+    const size_t denseEnd = global.keys.size();
+    global.Add(pad + T - 3, pad + 30, 100.0f);  // strays in the clearing, apart from each other
+    global.Add(pad + T + 2, pad + 95, 100.0f);
+    // Only the anchors in each tile's own buffer: tile (ox, oy) of the wide tile reads global pixels
+    // ox .. ox + T + 2 pad of the rows 0 .. T + 2 pad.
+    const auto render = [&](int size, int ox, int oy) {
+        SplatRasterizer r;
+        r.Reset(size, Disc::kDisc13, pad);
+        for (size_t i = 0; i < global.keys.size(); ++i) {
+            const int x = global.cx[i] - ox, y = global.cy[i] - oy;
+            if (x >= 0 && y >= 0 && x < size + 2 * pad && y < size + 2 * pad) r.Add(x, y, global.keys[i]);
+        }
+        std::vector<uint8_t> rgba(static_cast<size_t>(size) * static_cast<size_t>(size) * 4);
+        r.ResolveAdaptive(rgba.data(), kMaxRadius);
+        return Pixels(rgba);
+    };
+    const auto left = render(T, 0, 0), right = render(T, T, 0);
+    const auto wide = render(2 * T, 0, 0);
+    size_t differ = 0, stray = 0;
+    constexpr size_t N = T;  // the wide tile has 2 N pixels a row
+    for (size_t y = 0; y < N; ++y)
+        for (size_t x = 0; x < N; ++x) {
+            differ += left[y * N + x] != wide[y * 2 * N + x];
+            differ += right[y * N + x] != wide[y * 2 * N + N + x];
+        }
+    EXPECT_EQ(differ, 0u) << "the two tiles draw what the tile over both draws";
+    for (size_t i = denseEnd; i < global.keys.size(); ++i)
+        for (const uint32_t p : wide) stray += p == static_cast<uint32_t>(global.keys[i]);
+    EXPECT_EQ(stray, 2u * 13u) << "the strays are base discs";
 }
 
 TEST(CopcTilerRasterizer, OrderableZKeepsTheOrderOfFloats) {
