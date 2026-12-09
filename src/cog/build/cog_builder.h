@@ -181,7 +181,8 @@ struct HostRaster {
     writer::GeoKeys geoKeys;
     /// Writes the window (x, y, w, h) of every band (samples of `type`, native byte order; and the
     /// mask byte, with `mask`), pixel-interleaved, rows `stride` bytes apart into `out`. Called one at a time, in no particular order; throws to
-    /// stop the write.
+    /// stop the write. Runs isolated: while it waits on the pool (a read of the library), its thread runs only
+    /// the tasks the fill spawned.
     std::function<void(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t* out, size_t stride)> fill;
 };
 

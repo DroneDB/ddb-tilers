@@ -32,6 +32,7 @@
 #include "cog/warp/warp_producer.h"
 #include "core/exec/parallel_for.h"
 #include "core/exec/task_group.h"
+#include "core/exec/thread_pool.h"
 
 namespace ddbt::cog::build {
 
@@ -353,8 +354,13 @@ public:
     void Produce(uint32_t col, Strip& s) override {
         const uint32_t x0 = col * raster_.blockSize;
         const uint32_t vw = std::min(raster_.blockSize, s.width - x0);
-        // The host fills one window at a time
+        // The host fills one window at a time. The fill runs isolated: a wait inside it (a read of
+        // the host that waits for a block another thread decodes) helps only with the tasks the fill
+        // spawned, never with a queued strip of this write or of another one, whose Produce would
+        // wait for this mutex (held by this very thread) or for that of a thread whose own fill
+        // waits for this one
         std::lock_guard<std::mutex> lock(mutex_);
+        const exec::IsolationScope isolated(this);
         if (!raster_.mask) {
             raster_.fill(x0, s.y0, vw, s.rows, s.Pixel(x0, 0), s.Stride());
         } else {

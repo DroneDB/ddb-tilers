@@ -377,7 +377,8 @@ DDBT_API ddbtErr ddbtRasterStatistics(const ddbtRaster *raster, const char *opti
  * `width` x `height` pixels at (x, y), of the raster's type in native byte order, interleaved, each
  * row `stride` bytes after the one before.
  * Called one window at a time. Returns 0 to go on, anything else to stop the write (which then
- * fails with DDBT_ERR_EXCEPTION). */
+ * fails with DDBT_ERR_EXCEPTION). It may call the library (ddbtRasterRead of a source): a wait
+ * of such a call runs only work of that call, never a window of this write or of another one. */
 typedef int (*ddbtFillCallback)(void *userData, int x, int y, int width, int height, uint8_t *out,
                                 size_t stride);
 
