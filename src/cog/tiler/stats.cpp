@@ -36,6 +36,7 @@
 #include "cog/tiler/stats_kernel.h"
 #include "core/exec/parallel_for.h"
 #include "core/exec/task_group.h"
+#include "core/exec/thread_pool.h"
 #include "ddbt/ddbt.h"
 
 namespace ddbt::cog::tiler {
@@ -656,6 +657,10 @@ BandStatistics GetBandStatistics(const CogSource& source, int band, const std::o
     memo.entries.emplace_back(key, entry);
     std::lock_guard lock(entry->mutex);
     if (!entry->done.load(std::memory_order_acquire)) {
+        // Isolated: while the pass waits for its tasks under the lock, this thread runs only those,
+        // never a task queued from outside (a strip of a write, a tile), which would keep every
+        // request for these statistics waiting for it and could itself wait for a lock
+        const exec::IsolationScope isolated(entry.get());
         const int n = source.BandCount();
         std::vector<int> bandsOfPass;
         if (contig) {

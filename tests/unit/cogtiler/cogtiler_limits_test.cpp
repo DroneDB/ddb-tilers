@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <random>
 #include <string>
@@ -31,6 +33,7 @@
 #include "core/tile/compat.h"
 #include "ddbt/ddbt.h"
 #include "../test_env.h"
+#include "core/exec/thread_pool.h"
 #include "core/io/platform.h"
 #include "synth_raster.h"
 
@@ -166,6 +169,89 @@ TEST(CogTilerLimits, StatisticsCacheIsBounded) {
     }
     EXPECT_LE(StatsCacheEntryCount(), kMaxStatsFiles * kMaxStatsNodataKeysPerFile);
     EXPECT_LE(StatsCacheFileCount(), kMaxStatsFiles);
+    ClearStatsCache();
+}
+
+namespace {
+
+// Tasks queued from outside the statistics, as the requests of other threads are: a feeder thread keeps
+// twice as many of them waiting in the pool as it has workers, and each one counts its runs on the
+// thread that asks for the statistics
+class OutsideTasks {
+public:
+    explicit OutsideTasks(ddbt::exec::ThreadPool& pool)
+        : pool_(pool), asker_(std::this_thread::get_id()), feeder_([this] { Feed(); }) {}
+    ~OutsideTasks() {
+        stop_ = true;
+        feeder_.join();
+        while (live_.load() != 0) std::this_thread::yield();
+    }
+    OutsideTasks(const OutsideTasks&) = delete;
+    OutsideTasks& operator=(const OutsideTasks&) = delete;
+    int Ran() const { return ran_.load(); }
+    int RanOnAsker() const { return onAsker_.load(); }
+
+private:
+    void Feed() {
+        const int queued = static_cast<int>(2 * pool_.Size()) + 8;
+        while (!stop_.load()) {
+            while (!stop_.load() && waiting_.load() < queued) {
+                ++waiting_;
+                ++live_;
+                pool_.Submit([this] { Run(); });
+            }
+            std::this_thread::yield();
+        }
+    }
+    void Run() {
+        --waiting_;
+        ++ran_;
+        if (std::this_thread::get_id() == asker_) ++onAsker_;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(20);
+        while (std::chrono::steady_clock::now() < until) {
+        }
+        --live_;  // last: the destructor waits for it
+    }
+
+    ddbt::exec::ThreadPool& pool_;
+    const std::thread::id asker_;
+    std::atomic<bool> stop_{false};
+    std::atomic<int> waiting_{0}, live_{0}, ran_{0}, onAsker_{0};
+    std::thread feeder_;  // last: starts once the members above exist
+};
+
+}  // namespace
+
+// The pass of a band's statistics runs under the lock of its entry, which every request for them
+// waits on: while it waits for its own tasks, the asking thread runs those only, never a task
+// queued from outside (a strip of a write, which could itself wait for a lock)
+TEST(CogTilerLimits, AStatisticsPassRunsNoTaskQueuedFromOutside) {
+    TempDir dir;
+    ClearStatsCache();
+    std::vector<fs::path> rasters;
+    for (int k = 0; k < 5; ++k) {
+        rasters.push_back(dir.path() / ("big" + std::to_string(k) + ".tif"));
+        SynthSpec s = Spec(2048, 1);
+        s.tile = 256;
+        s.value = [k](int, uint32_t x, uint32_t y) { return static_cast<float>((x + y + static_cast<uint32_t>(k)) % 251u); };
+        WriteSynth(rasters.back(), s);
+    }
+    std::vector<std::shared_ptr<const CogSource>> sources;
+    for (const auto& p : rasters) sources.push_back(CogSource::Open(p.string()));
+
+    int ran = 0, onAsker = 0;
+    {
+        OutsideTasks outside(ddbt::exec::DefaultPool());
+        for (const auto& src : sources) {
+            const BandStatistics st = GetBandStatistics(*src, 1, std::nullopt);
+            EXPECT_EQ(st.min, 0.0);
+            EXPECT_EQ(st.max, 250.0);
+        }
+        ran = outside.Ran();
+        onAsker = outside.RanOnAsker();
+    }
+    EXPECT_GT(ran, 0) << "outside tasks ran during the passes";
+    EXPECT_EQ(onAsker, 0) << "outside tasks run by the thread that held the lock of the statistics";
     ClearStatsCache();
 }
 
