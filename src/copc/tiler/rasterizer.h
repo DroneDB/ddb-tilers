@@ -158,26 +158,22 @@ public:
     static int AdaptiveRadius(int kthSquared, int maxRadius) noexcept;
 
     /// An outlier is a stray point, drawn at kRadius instead of the large disc its distance would
-    /// give: a blot beside a tree or the cloud. ResolveAdaptive (DemoteOutliers) takes as one:
+    /// give: a uniform blot beside a tree, in a gap of a canopy, beside the cloud. ResolveAdaptive
+    /// (DemoteOutliers) takes as one:
     ///  - a candidate: an anchor whose kNeighbours-th nearest anchor is more than kOutlierSpacingRatio
-    ///    times the spacing of the cloud where it is away (OutlierLimitSquared);
-    ///  - in a small group: the anchors with a larger disc are linked into groups (two candidates
-    ///    when one is within the distance of the other, any other pair when each is within the
-    ///    other's), and a group is small when it has fewer than kStrayGroup anchors or spans no more
-    ///    than twice the widest distance of its anchors (side by side, their discs, 0.8 times it, are
-    ///    one blot);
-    ///  - not inside the cloud: on one of the four sides of the box it was measured in
-    ///    (AdaptiveSearch) there is no anchor with a larger disc of another group. A point alone in
-    ///    a gap of a sparse part of the cloud (water, a canopy, sparse returns) fills the gap and
-    ///    keeps its disc; one beside a dense part (whose anchors have the 13-pixel disc) does not.
-    /// Every threshold is the cloud's own: its spacing where the point is, the distance of the
-    /// point and of the points around it, and kNeighbours.
-    ///
-    /// The spacing is the cloud's, not the tile's (copc::tiler::Cloud::Spacings, sampled on the
-    /// global pixel grid of the zoom): every tile of a zoom reads it at the same places. A limit
-    /// taken from each tile (the median of its own anchors, as ddb-tilers 0.16.1 did) changes from a
-    /// tile to the tile next to it and to the tile of the zoom below that covers the same pixels, so
-    /// the same point was a stray in one and a disc in the other: tiles disagreed along their edges.
+    ///    times the spacing of its place away (OutlierLimitSquared). A place where at least half the
+    ///    anchors around draw the 13-pixel disc is dense; elsewhere the spacing is the cloud's where the
+    ///    point is (copc::tiler::Cloud::Spacings, sampled on the global pixel grid of the zoom);
+    ///  - in a small group: the anchors with a larger disc are linked into groups, two when each is
+    ///    within the other's distance; a group of fewer than kStrayGroup anchors is always strays (a
+    ///    lone point or a few do not fill the gap they are in: it stays empty around a blot), and a
+    ///    larger one is strays when it spans no more than twice its widest distance (one blot) and no
+    ///    anchor with a larger disc of another group is on one of the four sides of the box its
+    ///    anchors were measured in (AdaptiveSearch): a clump beside the cloud, not a sparse surface.
+    /// Every threshold is the cloud's own: the spacing of the place, the distance of the point and of
+    /// the points around it, and kNeighbours. Nothing is the tile's: every tile of a zoom reads the
+    /// same spacing at the same place and the same anchors around a point, so tiles agree along their
+    /// edges (the median of each tile, which ddb-tilers 0.16.1 took, did not).
     ///
     /// A point whose kNeighbours-th neighbour is kOutlierSpacingRatio spacings away has
     /// kOutlierSpacingRatio^2 (16) times fewer points around it than its place of the cloud: what the
@@ -250,7 +246,11 @@ private:
     // The summed-area table of the anchors of the touched rectangle (counts_), and the number of
     // anchors in the box x0..x1, y0..y1 of the buffer (inclusive, clipped to the rectangle).
     void CountAnchors();
-    void SumCounts();  // counts_ holds 0/1 per cell of the rectangle: turns it into the table
+    void SumCounts(std::vector<uint32_t>& counts) const;  // 0/1 per cell of the rectangle: turns it into the table
+    // dense_: the same table for the anchors that draw the 13-pixel disc (more than kNeighbours others
+    // in the 5 x 5 box around), and the count of a table in a box
+    void CountDense();
+    int CountIn(const std::vector<uint32_t>& counts, int x0, int y0, int x1, int y1) const noexcept;
     // Gives the anchors of wide_ that are strays (kthSquared above the limit of the spacing where
     // they are, in a group of fewer than kStrayGroup such anchors) the radius kRadius.
     void DemoteOutliers(const SpacingField& spacing);
@@ -277,6 +277,7 @@ private:
     std::vector<uint64_t> centre_;  // padded_^2, all zero between tiles
     std::vector<uint64_t> best_;    // tile_^2: the maximum key per pixel of ResolveAdaptive
     std::vector<uint32_t> counts_;  // (touched width + 1) x (touched height + 1): CountAnchors
+    std::vector<uint32_t> dense_;   // the same size: CountDense
     std::vector<WideDisc> wide_;    // ResolveAdaptive's anchors with a larger disc (kept between tiles)
     std::vector<size_t> group_;     // DemoteOutliers: the union-find parent of each anchor of wide_
     std::vector<size_t> byX_;       // DemoteOutliers: the indices of wide_, by x

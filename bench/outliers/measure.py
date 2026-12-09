@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Renders the modern point-cloud tiles of a COPC with ddb-tilers (DDBT_LIB: the libddbt.so to measure) over
 the cloud's footprint (at most maxTilesPerSide tiles a side, around its centre), and the 512 px tiles of the
-zoom below over the same pixels; saves the opaque mask of the 256 px mosaic to $OUT/masks and prints one JSON
-line per zoom with the pixels where the two disagree.
+zoom below over the same pixels; saves the 256 px mosaic (RGBA) to $OUT/masks and prints one JSON line per
+zoom with the pixels where the two disagree. Labels "-2" (anchors) and "spacing" are saved only.
 
 usage: measure.py <copc> <name> <label> <zooms, comma separated> [maxTilesPerSide]
 """
@@ -93,9 +93,10 @@ def main():
     for z in zooms:
         rng = tile_range(info, z, 256, max_side)
         img = mosaic(path, z, rng, 256)
-        mask = img[:, :, 3] > 0
-        np.savez(os.path.join(OUT, "masks", f"{name}-z{z}-v{variant}.npz"), bits=np.packbits(mask), shape=mask.shape)
-        if int(variant) == -2:
+        np.savez_compressed(os.path.join(OUT, "masks", f"{name}-z{z}-v{variant}.npz"),
+                            rgba=np.ascontiguousarray(img).view(np.uint32)[:, :, 0])
+        if variant in ("-2", "spacing"):
+            print(json.dumps({"cloud": name, "variant": variant, "z": z}), flush=True)
             continue
         m = metrics(img)
         # Agreement: the 512-px tiles of z - 1 over the same pixels
@@ -105,7 +106,7 @@ def main():
         oy, ox = (y0 - 2 * r512[2]) * 256, (x0 - 2 * r512[0]) * 256
         big = big[oy:oy + img.shape[0], ox:ox + img.shape[1]]
         m["disagreePx"] = int((np.any(big != img, axis=2)).sum())
-        m.update({"cloud": name, "variant": int(variant), "z": z, "tiles": (x1 - x0 + 1) * (y1 - y0 + 1)})
+        m.update({"cloud": name, "variant": variant, "z": z, "tiles": (x1 - x0 + 1) * (y1 - y0 + 1)})
         print(json.dumps(m), flush=True)
         if shots:
             Image.fromarray(img).save(os.path.join(OUT, "shots", f"{name}-z{z}-v{variant}.png"))

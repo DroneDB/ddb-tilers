@@ -208,11 +208,11 @@ double SplatRasterizer::OutlierLimitSquared(double spacing) noexcept {
     return kOutlierSpacingRatio * kOutlierSpacingRatio * s * s;
 }
 
-void SplatRasterizer::SumCounts() {
+void SplatRasterizer::SumCounts(std::vector<uint32_t>& counts) const {
     const size_t w = static_cast<size_t>(dirtyMaxX_ - dirtyMinX_ + 1) + 1;
     const size_t h = static_cast<size_t>(dirtyMaxY_ - dirtyMinY_ + 1) + 1;
     for (size_t y = 1; y < h; ++y) {
-        uint32_t* out = counts_.data() + y * w;
+        uint32_t* out = counts.data() + y * w;
         const uint32_t* above = out - w;
         uint32_t inRow = 0;
         for (size_t x = 1; x < w; ++x) {
@@ -232,19 +232,40 @@ void SplatRasterizer::CountAnchors() {
         uint32_t* out = counts_.data() + y * w;
         for (size_t x = 1; x < w; ++x) out[x] = row[x - 1] != 0;
     }
-    SumCounts();
+    SumCounts(counts_);
 }
 
-int SplatRasterizer::AnchorsIn(int x0, int y0, int x1, int y1) const noexcept {
+void SplatRasterizer::CountDense() {
+    const size_t w = static_cast<size_t>(dirtyMaxX_ - dirtyMinX_ + 1) + 1;
+    const size_t h = static_cast<size_t>(dirtyMaxY_ - dirtyMinY_ + 1) + 1;
+    dense_.assign(w * h, 0);
+    const size_t P = static_cast<size_t>(padded_);
+    for (size_t y = 1; y < h; ++y) {
+        const int by = dirtyMinY_ + static_cast<int>(y) - 1;
+        const uint64_t* row = centre_.data() + static_cast<size_t>(by) * P;
+        uint32_t* out = dense_.data() + y * w;
+        for (size_t x = 1; x < w; ++x) {
+            const int bx = dirtyMinX_ + static_cast<int>(x) - 1;
+            out[x] = row[bx] != 0 && AnchorsIn(bx - kRadius, by - kRadius, bx + kRadius, by + kRadius) > kNeighbours;
+        }
+    }
+    SumCounts(dense_);
+}
+
+int SplatRasterizer::CountIn(const std::vector<uint32_t>& counts, int x0, int y0, int x1, int y1) const noexcept {
     x0 = std::max(x0, dirtyMinX_) - dirtyMinX_;
     y0 = std::max(y0, dirtyMinY_) - dirtyMinY_;
     x1 = std::min(x1, dirtyMaxX_) - dirtyMinX_;
     y1 = std::min(y1, dirtyMaxY_) - dirtyMinY_;
     if (x0 > x1 || y0 > y1) return 0;
     const size_t w = static_cast<size_t>(dirtyMaxX_ - dirtyMinX_ + 1) + 1;
-    const uint32_t* c = counts_.data();
+    const uint32_t* c = counts.data();
     const auto at = [&](int x, int y) { return c[static_cast<size_t>(y) * w + static_cast<size_t>(x)]; };
     return static_cast<int>(at(x1 + 1, y1 + 1) - at(x0, y1 + 1) - at(x1 + 1, y0) + at(x0, y0));
+}
+
+int SplatRasterizer::AnchorsIn(int x0, int y0, int x1, int y1) const noexcept {
+    return CountIn(counts_, x0, y0, x1, y1);
 }
 
 int SplatRasterizer::KthNeighbourSquared(int x, int y, int search) const noexcept {
@@ -299,21 +320,34 @@ double SpacingField::At(int x, int y) const noexcept {
 }
 
 void SplatRasterizer::DemoteOutliers(const SpacingField& spacing) {
-    // The candidates: beyond the limit of the cloud's spacing where they are
+    // The candidates: beyond the limit of the spacing of the place they are in. A place where at least
+    // half the anchors around (within the search, less the box of their own density test, so that it
+    // stays within the anchors every tile reads) draw the 13-pixel disc is dense, whatever the spacing
+    // of its column of the octree, which counts the gaps between the trees of a canopy as area;
+    // elsewhere, the cloud's spacing where it is
     candidate_.assign(wide_.size(), 0);
     bool any = false;
+    const int around = search_ - kRadius;
+    bool counted = false;
     for (size_t i = 0; i < wide_.size(); ++i) {
-        candidate_[i] = static_cast<double>(wide_[i].kthSquared) > OutlierLimitSquared(spacing.At(wide_[i].x, wide_[i].y));
+        const WideDisc& d = wide_[i];
+        if (static_cast<double>(d.kthSquared) <= OutlierLimitSquared(0)) continue;  // within any limit
+        if (!counted) {
+            CountDense();
+            counted = true;
+        }
+        const int x0 = d.x - around, y0 = d.y - around, x1 = d.x + around, y1 = d.y + around;
+        const bool dense = 2 * CountIn(dense_, x0, y0, x1, y1) >= AnchorsIn(x0, y0, x1, y1);
+        candidate_[i] = static_cast<double>(d.kthSquared) > OutlierLimitSquared(dense ? 0 : spacing.At(d.x, d.y));
         any = any || candidate_[i];
     }
     if (!any) return;
     // The groups of the anchors with a larger disc (union-find over the indices of wide_, scanned by
-    // x: a pair is farther than the largest distance once their x are). Two candidates are linked
-    // when one is within the kNeighbours-th neighbour distance of the other; a candidate and an anchor
-    // within the limit, or two such anchors, when each is within the other's: a sparse surface is
-    // linked through all of its points, while a clump of strays links to the edge of the cloud beside
-    // it only if it is among the neighbours of that edge (it is not: the edge's neighbours are the
-    // cloud's, much closer).
+    // x: a pair is farther than the largest distance once their x are). Two are linked when each is
+    // within the kNeighbours-th neighbour distance of the other: a sparse surface is linked through
+    // all of its points, each a neighbour of its neighbours, while a lone point does not link to the
+    // edge of a gap or of the cloud by its own long distance (it is not among the neighbours of that
+    // edge, which are the cloud's, much closer).
     byX_.resize(wide_.size());
     int widest = 0;
     for (size_t i = 0; i < wide_.size(); ++i) {
@@ -333,9 +367,7 @@ void SplatRasterizer::DemoteOutliers(const SpacingField& spacing) {
             const WideDisc& q = wide_[byX_[b]];
             const int dx = q.x - p.x, dy = q.y - p.y;
             if (dx * dx > widest) break;
-            const bool both = candidate_[byX_[a]] && candidate_[byX_[b]];
-            const int reach = both ? std::max(p.kthSquared, q.kthSquared) : std::min(p.kthSquared, q.kthSquared);
-            if (dx * dx + dy * dy <= reach) group_[root(byX_[a])] = root(byX_[b]);
+            if (dx * dx + dy * dy <= std::min(p.kthSquared, q.kthSquared)) group_[root(byX_[a])] = root(byX_[b]);
         }
     }
     // The size, the extent and the widest distance of each group, on its root
@@ -354,14 +386,18 @@ void SplatRasterizer::DemoteOutliers(const SpacingField& spacing) {
     for (size_t i = 0; i < wide_.size(); ++i) {
         if (!candidate_[i]) continue;
         const size_t r = root(i);
-        // A small group: fewer than kStrayGroup anchors, or a clump that spans no more than twice the
-        // widest distance of its anchors (side by side, their discs, of 0.8 times it, are one blot)
+        // Fewer than kStrayGroup anchors: a lone point or a few, which do not fill the gap they are in
+        // (the gap stays empty around them, inside the cloud or beside it): strays
+        if (groupSize_[r] < kStrayGroup) {
+            wide_[i].radius = kRadius;
+            continue;
+        }
+        // Enough anchors to describe a sparse part of the cloud (water, a canopy), unless they are a
+        // clump spanning no more than twice their widest distance (side by side, their discs, of 0.8
+        // times it, are one blot) that the cloud does not surround: then strays too
         const auto& e = extent_[r];
         const double span = static_cast<double>(e[2] - e[0]) * (e[2] - e[0]) + static_cast<double>(e[3] - e[1]) * (e[3] - e[1]);
-        if (groupSize_[r] >= kStrayGroup && span > 4.0 * e[4]) continue;
-        // A small group inside the cloud fills a gap of a sparse part of it (water, a canopy): it is a
-        // stray only when the cloud is not around it, on every side of the box of its distance
-        if (!Enclosed(i, r, root)) wide_[i].radius = kRadius;
+        if (span <= 4.0 * e[4] && !Enclosed(i, r, root)) wide_[i].radius = kRadius;
     }
 }
 

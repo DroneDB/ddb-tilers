@@ -290,11 +290,12 @@ TEST(CopcTilerRasterizer, SplatEqualsTheMaximumKeyOverTheDiscAndIgnoresOrder) {
 // largest key); each draws the disc dx^2 + dy^2 <= r^2 of r = AdaptiveRadius(the squared distance to
 // its kNeighbours-th nearest other anchor within AdaptiveSearch(maxRadius) along each axis), except
 // the strays. The anchors with a larger disc (measured: those within the zone of the rasterizer,
-// max(maxRadius, pad - search) around the tile) form groups: two candidates (distance above
-// OutlierLimitSquared(spacing)) are linked when one is within the distance of the other, any other
-// pair when each is within the other's. A candidate whose group is small (fewer than kStrayGroup, or
-// spanning no more than twice its widest distance) and that has no anchor of another group on one of
-// the four sides of the search box around it draws the 13-pixel disc.
+// max(maxRadius, pad - search) around the tile) form groups, two linked when each is within the
+// distance of the other. A candidate (distance above OutlierLimitSquared(spacing)) whose group is small (fewer than kStrayGroup, or
+// a group of fewer than kStrayGroup, or one spanning no more than twice its widest distance with no
+// anchor of another group on one of the four sides of the search box around it, draws the 13-pixel
+// disc. A candidate's limit is that of a dense cloud where at least half the anchors around draw the
+// 13-pixel disc.
 std::vector<uint32_t> BruteAdaptive(int T, int pad, int maxRadius, const std::vector<int>& cx,
                                     const std::vector<int>& cy, const std::vector<uint64_t>& keys,
                                     double spacing = 0) {
@@ -328,9 +329,29 @@ std::vector<uint32_t> BruteAdaptive(int T, int pad, int maxRadius, const std::ve
     std::vector<int> radius(at.size());
     for (size_t i = 0; i < at.size(); ++i)
         radius[i] = measured(at[i]) ? SplatRasterizer::AdaptiveRadius(kth[i], maxRadius) : SplatRasterizer::kRadius;
-    const double limit = SplatRasterizer::OutlierLimitSquared(spacing);
+    // A place is dense when at least half the anchors within search - kRadius draw the 13-pixel disc
+    // (more than kNeighbours others in their 5 x 5 box); its limit is then that of a dense cloud
+    const auto count = [&](int x0, int y0, int x1, int y1, bool denseOnly) {
+        int n = 0;
+        for (const auto& [x, y] : at) {
+            if (x < x0 || x > x1 || y < y0 || y > y1) continue;
+            if (!denseOnly) { ++n; continue; }
+            int box = 0;
+            for (const auto& [ox, oy] : at) box += std::abs(ox - x) <= 2 && std::abs(oy - y) <= 2;
+            n += box - 1 > k;
+        }
+        return n;
+    };
+    const int around = search - SplatRasterizer::kRadius;
+    std::vector<char> isCandidate(at.size(), 0);
+    for (size_t i = 0; i < at.size(); ++i) {
+        if (radius[i] <= SplatRasterizer::kRadius || kth[i] <= SplatRasterizer::OutlierLimitSquared(0)) continue;
+        const int x0 = at[i][0] - around, y0 = at[i][1] - around, x1 = at[i][0] + around, y1 = at[i][1] + around;
+        const bool dense = 2 * count(x0, y0, x1, y1, true) >= count(x0, y0, x1, y1, false);
+        isCandidate[i] = kth[i] > SplatRasterizer::OutlierLimitSquared(dense ? 0 : spacing);
+    }
     const auto wide = [&](size_t i) { return radius[i] > SplatRasterizer::kRadius; };
-    const auto candidate = [&](size_t i) { return wide(i) && kth[i] > limit; };
+    const auto candidate = [&](size_t i) { return isCandidate[i] != 0; };
     // The groups (a flood over the links)
     std::vector<int> group(at.size(), -1);
     struct Group {
@@ -356,8 +377,7 @@ std::vector<uint32_t> BruteAdaptive(int T, int pad, int maxRadius, const std::ve
             for (size_t b = 0; b < at.size(); ++b) {
                 if (group[b] >= 0 || !wide(b)) continue;
                 const int dx = at[b][0] - at[a][0], dy = at[b][1] - at[a][1];
-                const int reach = candidate(a) && candidate(b) ? std::max(kth[a], kth[b]) : std::min(kth[a], kth[b]);
-                if (dx * dx + dy * dy <= reach) {
+                if (dx * dx + dy * dy <= std::min(kth[a], kth[b])) {
                     group[b] = g;
                     todo.push_back(b);
                 }
@@ -385,8 +405,8 @@ std::vector<uint32_t> BruteAdaptive(int T, int pad, int maxRadius, const std::ve
             const Group& G = groups[static_cast<size_t>(group[i])];
             const double span = static_cast<double>(G.maxX - G.minX) * (G.maxX - G.minX) +
                                 static_cast<double>(G.maxY - G.minY) * (G.maxY - G.minY);
-            const bool small = G.size < static_cast<size_t>(SplatRasterizer::kStrayGroup) || span <= 4.0 * G.widest;
-            if (small && !enclosed(i)) r = SplatRasterizer::kRadius;
+            if (G.size < static_cast<size_t>(SplatRasterizer::kStrayGroup) || (span <= 4.0 * G.widest && !enclosed(i)))
+                r = SplatRasterizer::kRadius;
         }
         const uint64_t key = anchor[static_cast<size_t>(y) * static_cast<size_t>(P) + static_cast<size_t>(x)];
         for (int dy = -r; dy <= r; ++dy)
@@ -611,34 +631,62 @@ TEST(CopcTilerRasterizer, AGroupOfSixOrMoreSparsePointsSpreadBeyondTheirDiscsKee
     EXPECT_EQ(Pixels(rgba), BruteAdaptive(kTile, pad, kMaxRadius, scene.cx, scene.cy, scene.keys));
 }
 
-// A point alone in a gap of a sparse part of the cloud (water, a canopy), with points of the cloud on
-// every side: it fills the gap, and keeps its disc; the same point beside a dense part of the cloud,
-// with nothing on its other side, is a stray
-TEST(CopcTilerRasterizer, AStrayInsideASparsePartKeepsItsDiscAndOneBesideADensePartDoesNot) {
+// A lone point keeps the base disc wherever it is: in a gap of a canopy (dense parts on every side), in a
+// gap of a sparse part of the cloud, beside the cloud. A disc as wide as the gap does not fill it: the gap
+// stays empty around a uniform blot
+TEST(CopcTilerRasterizer, ALonePointKeepsTheBaseDiscInACanopyGapInASparsePartAndBesideTheCloud) {
     const int pad = SplatRasterizer::AdaptivePad(kMaxRadius);
     std::vector<uint8_t> rgba(static_cast<size_t>(kTile) * kTile * 4);
-    for (const bool inside : {true, false}) {
-        SCOPED_TRACE(inside);
+    for (const int where : {0, 1, 2}) {
+        SCOPED_TRACE(where);
         Scene scene;
-        // A sparse grid 10 px apart across the whole tile, or a dense block on its left only
-        if (inside) {
-            for (int y = pad - 40; y < pad + kTile + 40; y += 10)
-                for (int x = pad - 40; x < pad + kTile + 40; x += 10)
-                    if (std::abs(x - (pad + 64)) > 26 || std::abs(y - (pad + 64)) > 26) scene.Add(x, y);
-        } else {
-            scene.Block(pad - 40, pad - 40, pad + 31, pad + kTile + 40);
-        }
-        // The point in the middle of a gap of 50 px: its 4th neighbour about 35 px away, a candidate
+        const auto inGap = [&](int x, int y) { return std::abs(x - (pad + 64)) <= 26 && std::abs(y - (pad + 64)) <= 26; };
+        for (int y = pad - 40; y < pad + kTile + 40; ++y)
+            for (int x = pad - 40; x < pad + kTile + 40; ++x) {
+                if (inGap(x, y)) continue;
+                if (where == 0) scene.Add(x, y);                                   // a canopy all around
+                if (where == 1 && x % 10 == 0 && y % 10 == 0) scene.Add(x, y);     // a sparse part all around
+                if (where == 2 && x <= pad + 30) scene.Add(x, y);                  // the cloud on the left only
+            }
         scene.Add(pad + 64, pad + 64, 100.0f);
         const uint64_t point = scene.keys.back();
         SplatRasterizer s;
         s.Reset(kTile, Disc::kDisc13, pad);
         scene.Feed(s);
         s.ResolveAdaptive(rgba.data(), kMaxRadius);
-        if (inside) EXPECT_GT(Covered(rgba, point), 13u);
-        else EXPECT_EQ(Covered(rgba, point), 13u);
-        EXPECT_EQ(Pixels(rgba), BruteAdaptive(kTile, pad, kMaxRadius, scene.cx, scene.cy, scene.keys));
+        EXPECT_EQ(Covered(rgba, point), 13u);
+        if (where != 0) EXPECT_EQ(Pixels(rgba), BruteAdaptive(kTile, pad, kMaxRadius, scene.cx, scene.cy, scene.keys));
     }
+}
+
+// A sparse part of many points (36, 12 px apart) with dense parts all around it: its place counts as dense,
+// so its points are candidates, but they are one group spread beyond their discs, a surface: it keeps its
+// discs and has no hole
+TEST(CopcTilerRasterizer, ASparsePartOfManyPointsInsideDenseOnesKeepsItsDiscsAndHasNoHoles) {
+    const int pad = SplatRasterizer::AdaptivePad(kMaxRadius);
+    Scene scene;
+    const auto inPatch = [&](int x, int y) { return x >= pad + 30 && x < pad + 100 && y >= pad + 30 && y < pad + 100; };
+    for (int y = pad - 40; y < pad + kTile + 40; ++y)
+        for (int x = pad - 40; x < pad + kTile + 40; ++x)
+            if (!inPatch(x, y)) scene.Add(x, y);
+    const size_t first = scene.keys.size();
+    for (int y = pad + 34; y < pad + 100; y += 12)
+        for (int x = pad + 34; x < pad + 100; x += 12) scene.Add(x, y);
+    ASSERT_EQ(scene.keys.size() - first, 36u);
+    SplatRasterizer s;
+    s.Reset(kTile, Disc::kDisc13, pad);
+    scene.Feed(s);
+    std::vector<uint8_t> rgba(static_cast<size_t>(kTile) * kTile * 4);
+    s.ResolveAdaptive(rgba.data(), kMaxRadius);
+    const auto px = Pixels(rgba);
+    // Among its inner points (the outer ones, a few pixels from the dense parts, have small discs)
+    size_t holes = 0;
+    for (int y = 46; y <= 82; ++y)
+        for (int x = 46; x <= 82; ++x) holes += px[static_cast<size_t>(y) * kTile + x] == 0;
+    EXPECT_EQ(holes, 0u);
+    size_t covered = 0;
+    for (size_t i = first; i < scene.keys.size(); ++i) covered += Covered(rgba, scene.keys[i]);
+    EXPECT_GT(covered, 36u * 13u * 2u);
 }
 
 TEST(CopcTilerRasterizer, ASparseTileKeepsItsLargeDiscsAndHasNoGaps) {
@@ -682,18 +730,18 @@ TEST(CopcTilerRasterizer, ASparsePartBesideADensePartKeepsItsDiscsAndHasNoHoles)
 }
 
 TEST(CopcTilerRasterizer, TheLimitIsThatOfTheCloudSpacingGivenNotOfTheTile) {
-    // On the tile: a dense patch and a stray 22 px away. Around it, in the padding and on the tile,
-    // a grid 6 px apart, more anchors than the patch: the limit does not come from them (a tile next
-    // to this one would have others) but from the spacing given, the cloud's at the zoom.
+    // A grid 6 px apart over the tile and around it, with a gap holding one point 22 px from the
+    // nearest: the limit does not come from the anchors (a tile next to this one would have others)
+    // but from the spacing given, the cloud's where the point is (the place is not dense: a grid
+    // point draws more than the 13-pixel disc)
     const int pad = SplatRasterizer::AdaptivePad(kMaxRadius);
     Scene scene;
-    scene.Block(pad + 20, pad + 54, pad + 40, pad + 74);
-    scene.Add(pad + 62, pad + 64, 100.0f);
-    const uint64_t stray = scene.keys.back();
     const int P = kTile + 2 * pad;
     for (int y = 0; y < P; y += 6)
         for (int x = 0; x < P; x += 6)
-            if (x < pad || y < pad + 40 || x >= pad + kTile || y >= pad + kTile) scene.Add(x, y);
+            if (std::abs(x - (pad + 64)) > 21 || std::abs(y - (pad + 64)) > 21) scene.Add(x, y);
+    scene.Add(pad + 64, pad + 64, 100.0f);
+    const uint64_t stray = scene.keys.back();
     ASSERT_GT(scene.keys.size(), size_t{1000});
     std::vector<uint8_t> rgba(static_cast<size_t>(kTile) * kTile * 4);
     for (const double spacing : {0.0, 2.0, 8.0}) {
@@ -701,8 +749,8 @@ TEST(CopcTilerRasterizer, TheLimitIsThatOfTheCloudSpacingGivenNotOfTheTile) {
         s.Reset(kTile, Disc::kDisc13, pad);
         scene.Feed(s);
         s.ResolveAdaptive(rgba.data(), kMaxRadius, spacing);
-        // Below the floor the limit is 11.3 px and the stray, 22 px from the patch, is one; with
-        // a spacing of 8 px the limit is 32 px and it keeps the disc of its distance
+        // Below the floor the limit is 11.3 px and the point, alone, is a stray; with a spacing of 8 px
+        // the limit is 32 px and it keeps the disc of its distance
         if (spacing < 8) EXPECT_EQ(Covered(rgba, stray), 13u) << spacing;
         else EXPECT_GT(Covered(rgba, stray), 13u) << spacing;
         EXPECT_EQ(Pixels(rgba), BruteAdaptive(kTile, pad, kMaxRadius, scene.cx, scene.cy, scene.keys, spacing)) << spacing;
