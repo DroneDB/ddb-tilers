@@ -1,0 +1,25 @@
+diff --git a/src/copc/tiler/copc_tiler.cpp b/src/copc/tiler/copc_tiler.cpp
+index 213df63..8aea17c 100644
+--- a/src/copc/tiler/copc_tiler.cpp
++++ b/src/copc/tiler/copc_tiler.cpp
+@@ -878,6 +878,20 @@ void RenderSplat(const Cloud& cloud, const tile::compat::GlobalMercator& m, int
+                          : s.splat.ResolveAdaptive(rgba.data(), kAdaptiveMaxRadius,
+                                                    CloudSpacing(cloud, m, Rect{tb.min.x, tb.min.y, tb.max.x, tb.max.y},
+                                                                 res, tileSize, anchorPad));
++    // Study build only (bench/outliers/study.patch): the spacing of the cloud at each pixel, in
++    // hundredths of a pixel, in red, green and blue
++    if (!hybrid && std::getenv("DDBT_STUDY_SPACING") != nullptr) {
++        const SpacingField f = CloudSpacing(cloud, m, Rect{tb.min.x, tb.min.y, tb.max.x, tb.max.y}, res, tileSize, anchorPad);
++        uint32_t* px = reinterpret_cast<uint32_t*>(rgba.data());
++        for (int y = 0; y < tileSize; ++y)
++            for (int x = 0; x < tileSize; ++x) {
++                const auto v = static_cast<uint32_t>(std::min(std::lround(f.At(x + anchorPad, y + anchorPad) * 100), 0xffffffL));
++                px[static_cast<size_t>(y) * static_cast<size_t>(tileSize) + static_cast<size_t>(x)] = v | 0xff000000u;
++            }
++        info.opaque = static_cast<uint64_t>(tileSize) * static_cast<uint64_t>(tileSize);
++        info.blank = false;
++        return;
++    }
+     if (info.opaque == 0) info.blank = true;
+ }
+ 
