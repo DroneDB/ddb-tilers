@@ -32,6 +32,7 @@
 #include "core/tile/compat.h"
 #include "ddbt/ddbt.h"
 #include "gdal_palette_average.h"
+#include "peak_memory.h"
 #include "test_env.h"
 
 TEST(Api, Version) {
@@ -1907,23 +1908,6 @@ std::string WholeRasterWarp(uint32_t rasterSize, uint32_t width, uint32_t height
     return text;
 }
 
-// The peak resident memory of the process (VmHWM, KiB): Linux only, -1 elsewhere
-long PeakKib() {
-    std::ifstream status("/proc/self/status");
-    std::string line;
-    while (std::getline(status, line))
-        if (line.rfind("VmHWM:", 0) == 0) return std::stol(line.substr(6));
-    return -1;
-}
-
-// The peak resident memory of the process (VmHWM, KiB) after it is reset to the current one: Linux only, -1 elsewhere
-long ResetPeakKib() {
-#ifdef __linux__
-    std::ofstream("/proc/self/clear_refs") << "5";
-#endif
-    return PeakKib();
-}
-
 }  // namespace
 
 // The warp of a raster onto its own grid gives its samples, band after band, in the buffer of the
@@ -1969,7 +1953,8 @@ TEST(HostApi, WarpRasterGivesTheSamplesOfTheGridBandAfterBand) {
 // raises the peak memory of the process by about that, not twice it (a copy into the buffer of the
 // C API held the warp twice)
 TEST(HostApi, WarpRasterHoldsItsSamplesOnce) {
-    if (PeakKib() < 0) GTEST_SKIP() << "the peak memory of the process is read on Linux";
+    using ddbt::test::PeakKib;
+    if (const auto why = ddbt::test::PeakMemoryUnmeasurable()) GTEST_SKIP() << *why;
     namespace syn = ddbt::cog::tiler::testing;
     const auto dir = ApiScratch("warp-raster-once");
     const std::string path = (dir / "r.tif").string();
@@ -1977,7 +1962,7 @@ TEST(HostApi, WarpRasterHoldsItsSamplesOnce) {
     spec.value = [](int band0, uint32_t x, uint32_t y) { return static_cast<float>(static_cast<uint32_t>(band0) + x + y); };
     syn::WriteSynth(path, spec);
 
-    const long before = ResetPeakKib();
+    const long before = ddbt::test::ResetPeakKib();
     char* info = nullptr;
     uint8_t* samples = nullptr;
     size_t size = 0;
