@@ -103,6 +103,32 @@ public:
     /// visits nodes; ~0u when unknown. Computed on first use (reads every hierarchy page).
     uint32_t DroneDbRank(uint64_t nodeId) const;
 
+    /// The spacing of the points of the cloud (cloud units) at the octree levels below a depth
+    /// limit, place by place: for each column of the octree at the deepest level read (and each
+    /// leaf above it, a place the octree subdivides less), the side of the column over the square
+    /// root of the points read in it (its own, and its share of those of the columns above it).
+    /// It is the cloud's, not a tile's: every tile of a zoom reads it at the same places, so the
+    /// tiles that take their stray points against it (SplatRasterizer::ResolveAdaptive) agree along
+    /// their edges, and a sparse part of the cloud (water, the ground under a canopy) is measured
+    /// against its own spacing, a dense part against its own.
+    struct ColumnSpacings {
+        int deepest = 0;                                              // the deepest level read
+        double minX = 0, minY = 0;                                    // the corner of the octree
+        std::vector<double> cellWidth;                                // the side of a column, per level
+        std::vector<std::unordered_map<uint64_t, double>> columns;    // the spacing of each column, per level
+        double median = 0;  // the point-weighted median: the spacing of a typical place
+
+        /// The spacing at (x, y) (cloud units): that of the column holding it, else the median
+        double At(double x, double y) const;
+        static uint64_t Key(int64_t x, int64_t y) noexcept {
+            return (static_cast<uint64_t>(static_cast<uint32_t>(x)) << 32) | static_cast<uint32_t>(y);
+        }
+    };
+    /// The ColumnSpacings of the levels below depthEnd (0: every level), from the whole hierarchy
+    /// (every page), computed once per depthEnd. Empty columns and a median of 0 when the
+    /// hierarchy cannot be read or holds no point.
+    std::shared_ptr<const ColumnSpacings> Spacings(int depthEnd) const;
+
 private:
     Cloud() = default;
     static std::shared_ptr<const Cloud> OpenImpl(const std::string& path, uint64_t size);
@@ -125,6 +151,8 @@ private:
     double heightMin_ = 0, heightMax_ = 0;
 
     mutable std::once_flag rankOnce_;
+    mutable std::mutex spacingMutex_;
+    mutable std::unordered_map<int, std::shared_ptr<const ColumnSpacings>> spacings_;
     mutable std::unordered_map<uint64_t, uint32_t> rank_;
 };
 

@@ -437,6 +437,84 @@ std::shared_ptr<const Cloud> Cloud::OpenImpl(const std::string& path, uint64_t s
     return c;
 }
 
+double Cloud::ColumnSpacings::At(double x, double y) const {
+    if (columns.empty()) return median;
+    const auto ix = static_cast<int64_t>(std::floor((x - minX) / cellWidth[static_cast<size_t>(deepest)]));
+    const auto iy = static_cast<int64_t>(std::floor((y - minY) / cellWidth[static_cast<size_t>(deepest)]));
+    for (int d = deepest; d >= 0; --d) {
+        const int up = deepest - d;
+        const auto& level = columns[static_cast<size_t>(d)];
+        if (const auto it = level.find(Key(ix >> up, iy >> up)); it != level.end()) return it->second;
+    }
+    return median;
+}
+
+std::shared_ptr<const Cloud::ColumnSpacings> Cloud::Spacings(int depthEnd) const {
+    const std::lock_guard lock(spacingMutex_);
+    if (const auto it = spacings_.find(depthEnd); it != spacings_.end()) return it->second;
+    auto out = std::make_shared<ColumnSpacings>();
+    const HierarchyIndex& h = file_->hierarchy();
+    if (auto all = h.All(); all.ok() && !all->nodes.empty()) {
+        int maxDepth = 0;
+        for (const HierarchyNode* n : all->nodes) maxDepth = std::max(maxDepth, n->key.d);
+        const int deepest = depthEnd > 0 ? std::min(depthEnd - 1, maxDepth) : maxDepth;
+        out->deepest = deepest;
+        out->minX = h.RootCube().minX;
+        out->minY = h.RootCube().minY;
+        for (int d = 0; d <= deepest; ++d) out->cellWidth.push_back(h.CellWidth(d));
+        // The points of each column (x, y) of each level, the nodes of a column summed over z
+        std::vector<std::unordered_map<uint64_t, double>> points(static_cast<size_t>(deepest) + 1);
+        for (const HierarchyNode* n : all->nodes)
+            if (n->key.d <= deepest)
+                points[static_cast<size_t>(n->key.d)][ColumnSpacings::Key(n->key.x, n->key.y)] += n->pointCount;
+        // The columns of the deepest level, and the leaves above it (a column no column below it
+        // subdivides): their spacing, and their points for the median
+        out->columns.resize(points.size());
+        std::vector<std::pair<double, double>> weighted;
+        for (int d = 0; d <= deepest; ++d) {
+            for (const auto& [key, own] : points[static_cast<size_t>(d)]) {
+                const auto x = static_cast<int32_t>(key >> 32), y = static_cast<int32_t>(key & 0xffffffffu);
+                if (d < deepest) {
+                    const auto& below = points[static_cast<size_t>(d) + 1];
+                    bool subdivided = false;
+                    for (int c = 0; c < 4 && !subdivided; ++c)
+                        subdivided = below.count(ColumnSpacings::Key(2 * x + (c & 1), 2 * y + (c >> 1))) > 0;
+                    if (subdivided) continue;
+                }
+                // Its share of the points of the columns above it, spread evenly over their area
+                double read = own;
+                int32_t ax = x, ay = y;
+                for (int a = d - 1; a >= 0; --a) {
+                    ax >>= 1;
+                    ay >>= 1;
+                    const auto& above = points[static_cast<size_t>(a)];
+                    if (const auto it = above.find(ColumnSpacings::Key(ax, ay)); it != above.end())
+                        read += it->second / std::ldexp(1.0, 2 * (d - a));
+                }
+                if (read <= 0) continue;
+                const double spacing = h.CellWidth(d) / std::sqrt(read);
+                out->columns[static_cast<size_t>(d)].emplace(key, spacing);
+                weighted.emplace_back(spacing, read);
+            }
+        }
+        if (!weighted.empty()) {
+            std::sort(weighted.begin(), weighted.end());
+            double total = 0;
+            for (const auto& w : weighted) total += w.second;
+            double seen = 0;
+            for (const auto& [s, w] : weighted) {
+                seen += w;
+                if (seen >= total / 2) {
+                    out->median = s;
+                    break;
+                }
+            }
+        }
+    }
+    spacings_.emplace(depthEnd, out);
+    return out;
+}
+
 uint32_t Cloud::DroneDbRank(uint64_t nodeId) const {
     std::call_once(rankOnce_, [this] {
         // copc_utils.cpp readCopcIndex: pages from a stack (the root first, a page's links pushed

@@ -160,6 +160,7 @@ Expected<WarpedRaster> WarpRegion(const std::string& path, const RegionRequest& 
     if (!out.colorTable.empty()) out.colorInterp[0] = "Palette";
     const size_t ss = plan->SampleSize(), pb = plan->PixelBytes();
     const size_t plane = static_cast<size_t>(out.width) * out.height * ss;
+    // Every sample is written below, strip after strip
     out.pixels.resize(plane * static_cast<size_t>(out.bands));
 
     const uint32_t B = plan->blockSize;
@@ -199,7 +200,8 @@ Expected<WarpedRaster> WarpRegion(const std::string& path, const RegionRequest& 
     // A working type wider than the output's: gdalwarp copies its buffer into the output's type
     if (outputType != out.type) {
         const size_t n = static_cast<size_t>(out.width) * out.height * static_cast<size_t>(out.bands);
-        std::vector<uint8_t> converted(n * tiff::SampleTypeSize(outputType));
+        encode::ByteBuffer converted;
+        converted.resize(n * tiff::SampleTypeSize(outputType));
         ConvertSamples(out.pixels.data(), out.type, converted.data(), outputType, n);
         out.pixels = std::move(converted);
         out.type = outputType;

@@ -203,16 +203,16 @@ int SplatRasterizer::AdaptiveRadius(int kthSquared, int maxRadius) noexcept {
     return r >= maxRadius ? maxRadius : std::max(kRadius, static_cast<int>(r));
 }
 
-double SplatRasterizer::OutlierLimitSquared(int medianSquared) noexcept {
-    constexpr double kFloor = kGaplessSpacing * kGaplessSpacing;
-    return kOutlierSpacingRatio * kOutlierSpacingRatio * std::max(static_cast<double>(medianSquared), kFloor);
+double SplatRasterizer::OutlierLimitSquared(double spacing) noexcept {
+    const double s = std::max(spacing, kGaplessSpacing);
+    return kOutlierSpacingRatio * kOutlierSpacingRatio * s * s;
 }
 
-void SplatRasterizer::SumCounts() {
+void SplatRasterizer::SumCounts(std::vector<uint32_t>& counts) const {
     const size_t w = static_cast<size_t>(dirtyMaxX_ - dirtyMinX_ + 1) + 1;
     const size_t h = static_cast<size_t>(dirtyMaxY_ - dirtyMinY_ + 1) + 1;
     for (size_t y = 1; y < h; ++y) {
-        uint32_t* out = counts_.data() + y * w;
+        uint32_t* out = counts.data() + y * w;
         const uint32_t* above = out - w;
         uint32_t inRow = 0;
         for (size_t x = 1; x < w; ++x) {
@@ -232,30 +232,40 @@ void SplatRasterizer::CountAnchors() {
         uint32_t* out = counts_.data() + y * w;
         for (size_t x = 1; x < w; ++x) out[x] = row[x - 1] != 0;
     }
-    SumCounts();
+    SumCounts(counts_);
 }
 
-void SplatRasterizer::CountSparse(double minSquared) {
+void SplatRasterizer::CountDense() {
     const size_t w = static_cast<size_t>(dirtyMaxX_ - dirtyMinX_ + 1) + 1;
     const size_t h = static_cast<size_t>(dirtyMaxY_ - dirtyMinY_ + 1) + 1;
-    counts_.assign(w * h, 0);
-    for (const WideDisc& d : wide_) {
-        if (static_cast<double>(d.kthSquared) <= minSquared) continue;
-        counts_[(static_cast<size_t>(d.y - dirtyMinY_) + 1) * w + static_cast<size_t>(d.x - dirtyMinX_) + 1] = 1;
+    dense_.assign(w * h, 0);
+    const size_t P = static_cast<size_t>(padded_);
+    for (size_t y = 1; y < h; ++y) {
+        const int by = dirtyMinY_ + static_cast<int>(y) - 1;
+        const uint64_t* row = centre_.data() + static_cast<size_t>(by) * P;
+        uint32_t* out = dense_.data() + y * w;
+        for (size_t x = 1; x < w; ++x) {
+            const int bx = dirtyMinX_ + static_cast<int>(x) - 1;
+            out[x] = row[bx] != 0 && AnchorsIn(bx - kRadius, by - kRadius, bx + kRadius, by + kRadius) > kNeighbours;
+        }
     }
-    SumCounts();
+    SumCounts(dense_);
 }
 
-int SplatRasterizer::AnchorsIn(int x0, int y0, int x1, int y1) const noexcept {
+int SplatRasterizer::CountIn(const std::vector<uint32_t>& counts, int x0, int y0, int x1, int y1) const noexcept {
     x0 = std::max(x0, dirtyMinX_) - dirtyMinX_;
     y0 = std::max(y0, dirtyMinY_) - dirtyMinY_;
     x1 = std::min(x1, dirtyMaxX_) - dirtyMinX_;
     y1 = std::min(y1, dirtyMaxY_) - dirtyMinY_;
     if (x0 > x1 || y0 > y1) return 0;
     const size_t w = static_cast<size_t>(dirtyMaxX_ - dirtyMinX_ + 1) + 1;
-    const uint32_t* c = counts_.data();
+    const uint32_t* c = counts.data();
     const auto at = [&](int x, int y) { return c[static_cast<size_t>(y) * w + static_cast<size_t>(x)]; };
     return static_cast<int>(at(x1 + 1, y1 + 1) - at(x0, y1 + 1) - at(x1 + 1, y0) + at(x0, y0));
+}
+
+int SplatRasterizer::AnchorsIn(int x0, int y0, int x1, int y1) const noexcept {
+    return CountIn(counts_, x0, y0, x1, y1);
 }
 
 int SplatRasterizer::KthNeighbourSquared(int x, int y, int search) const noexcept {
@@ -297,28 +307,130 @@ int SplatRasterizer::KthNeighbourSquared(int x, int y, int search) const noexcep
     return found == kNeighbours ? nearest[kNeighbours - 1] : 0;
 }
 
-void SplatRasterizer::DemoteOutliers(double limitSquared) {
-    // Anchors sparser than the tile limit may be a stray point or the sparse part of the cloud (the
-    // ground under a canopy, a lake of few returns) that the limit of a tile with a dense part
-    // takes for strays: the tile median does not tell them apart, and the same sparse part would
-    // be drawn in discs in one tile and in dots in the next. A sparse part is made of many such
-    // anchors: one with kOutlierCompany others within its own spacing is part of it, and keeps
-    // its disc. The count is over the anchors sparser than the floor of the limit (not than the
-    // limit of this tile), so that it does not change with the tile.
-    const double floorSquared = OutlierLimitSquared(0);
+double SpacingField::At(int x, int y) const noexcept {
+    if (step <= 0 || nx <= 0 || ny <= 0) return uniform;
+    // The nearest sample: global pixel g is nearest to sample floor((g + step / 2) / step)
+    const auto nearest = [this](int64_t g) {
+        const int64_t v = g + step / 2;
+        return v >= 0 ? v / step : -((-v + step - 1) / step);
+    };
+    const int64_t sx = std::clamp<int64_t>(nearest(originX + x) - firstX, 0, nx - 1);
+    const int64_t sy = std::clamp<int64_t>(nearest(originY + y) - firstY, 0, ny - 1);
+    return values[static_cast<size_t>(sy * nx + sx)];
+}
+
+void SplatRasterizer::DemoteOutliers(const SpacingField& spacing) {
+    // The candidates: beyond the limit of the spacing of the place they are in. A place where at least
+    // half the anchors around (within the search, less the box of their own density test, so that it
+    // stays within the anchors every tile reads) draw the 13-pixel disc is dense, whatever the spacing
+    // of its column of the octree, which counts the gaps between the trees of a canopy as area;
+    // elsewhere, the cloud's spacing where it is
+    candidate_.assign(wide_.size(), 0);
     bool any = false;
-    for (const WideDisc& d : wide_) any = any || static_cast<double>(d.kthSquared) > limitSquared;
+    const int around = search_ - kRadius;
+    bool counted = false;
+    for (size_t i = 0; i < wide_.size(); ++i) {
+        const WideDisc& d = wide_[i];
+        if (static_cast<double>(d.kthSquared) <= OutlierLimitSquared(0)) continue;  // within any limit
+        if (!counted) {
+            CountDense();
+            counted = true;
+        }
+        const int x0 = d.x - around, y0 = d.y - around, x1 = d.x + around, y1 = d.y + around;
+        const bool dense = 2 * CountIn(dense_, x0, y0, x1, y1) >= AnchorsIn(x0, y0, x1, y1);
+        candidate_[i] = static_cast<double>(d.kthSquared) > OutlierLimitSquared(dense ? 0 : spacing.At(d.x, d.y));
+        any = any || candidate_[i];
+    }
     if (!any) return;
-    CountSparse(floorSquared);
-    for (WideDisc& d : wide_) {
-        if (static_cast<double>(d.kthSquared) <= limitSquared) continue;
-        const int reach = static_cast<int>(std::ceil(std::sqrt(static_cast<double>(d.kthSquared))));
-        const int company = AnchorsIn(d.x - reach, d.y - reach, d.x + reach, d.y + reach) - 1;
-        if (company < kOutlierCompany) d.radius = kRadius;
+    // The groups of the anchors with a larger disc (union-find over the indices of wide_, scanned by
+    // x: a pair is farther than the largest distance once their x are). Two are linked when each is
+    // within the kNeighbours-th neighbour distance of the other: a sparse surface is linked through
+    // all of its points, each a neighbour of its neighbours, while a lone point does not link to the
+    // edge of a gap or of the cloud by its own long distance (it is not among the neighbours of that
+    // edge, which are the cloud's, much closer).
+    byX_.resize(wide_.size());
+    int widest = 0;
+    for (size_t i = 0; i < wide_.size(); ++i) {
+        byX_[i] = i;
+        widest = std::max(widest, wide_[i].kthSquared);
+    }
+    std::sort(byX_.begin(), byX_.end(), [this](size_t a, size_t b) { return wide_[a].x < wide_[b].x; });
+    group_.resize(wide_.size());
+    for (size_t i = 0; i < wide_.size(); ++i) group_[i] = i;
+    const auto root = [this](size_t i) {
+        while (group_[i] != i) i = group_[i] = group_[group_[i]];
+        return i;
+    };
+    for (size_t a = 0; a < byX_.size(); ++a) {
+        const WideDisc& p = wide_[byX_[a]];
+        for (size_t b = a + 1; b < byX_.size(); ++b) {
+            const WideDisc& q = wide_[byX_[b]];
+            const int dx = q.x - p.x, dy = q.y - p.y;
+            if (dx * dx > widest) break;
+            if (dx * dx + dy * dy <= std::min(p.kthSquared, q.kthSquared)) group_[root(byX_[a])] = root(byX_[b]);
+        }
+    }
+    // The size, the extent and the widest distance of each group, on its root
+    groupSize_.assign(wide_.size(), 0);
+    extent_.assign(wide_.size(), {INT_MAX, INT_MAX, INT_MIN, INT_MIN, 0});
+    for (size_t i = 0; i < wide_.size(); ++i) {
+        const size_t r = root(i);
+        ++groupSize_[r];
+        auto& e = extent_[r];
+        e[0] = std::min(e[0], wide_[i].x);
+        e[1] = std::min(e[1], wide_[i].y);
+        e[2] = std::max(e[2], wide_[i].x);
+        e[3] = std::max(e[3], wide_[i].y);
+        e[4] = std::max(e[4], wide_[i].kthSquared);
+    }
+    for (size_t i = 0; i < wide_.size(); ++i) {
+        if (!candidate_[i]) continue;
+        const size_t r = root(i);
+        // Fewer than kStrayGroup anchors: a lone point or a few, which do not fill the gap they are in
+        // (the gap stays empty around them, inside the cloud or beside it): strays
+        if (groupSize_[r] < kStrayGroup) {
+            wide_[i].radius = kRadius;
+            continue;
+        }
+        // Enough anchors to describe a sparse part of the cloud (water, a canopy), unless they are a
+        // clump spanning no more than twice their widest distance (side by side, their discs, of 0.8
+        // times it, are one blot) that the cloud does not surround: then strays too
+        const auto& e = extent_[r];
+        const double span = static_cast<double>(e[2] - e[0]) * (e[2] - e[0]) + static_cast<double>(e[3] - e[1]) * (e[3] - e[1]);
+        if (span <= 4.0 * e[4] && !Enclosed(i, r, root)) wide_[i].radius = kRadius;
     }
 }
 
-size_t SplatRasterizer::ResolveAdaptive(uint8_t* rgba, int maxRadius) {
+template <typename Root>
+bool SplatRasterizer::Enclosed(size_t i, size_t groupRoot, const Root& root) const {
+    const WideDisc& d = wide_[i];
+    // The box the distance was measured in (AdaptiveSearch): the whole neighbourhood the anchor's disc
+    // is sized from, which lies within the anchors every tile reads around its edge (AdaptivePad), so
+    // the tiles next to each other see the same anchors in it
+    const int reach = search_;
+    // The four quadrants around the anchor (each half-axis in one of them) and the anchors of the
+    // group in each, which do not count: a clump of strays surrounds each of its own points
+    const int box[4][4] = {{d.x + 1, d.y - reach, d.x + reach, d.y},
+                           {d.x - reach, d.y - reach, d.x, d.y - 1},
+                           {d.x - reach, d.y, d.x - 1, d.y + reach},
+                           {d.x, d.y + 1, d.x + reach, d.y + reach}};
+    for (const auto& q : box) {
+        bool found = false;
+        for (size_t j = 0; j < wide_.size() && !found; ++j)
+            found = root(j) != groupRoot && wide_[j].x >= q[0] && wide_[j].x <= q[2] && wide_[j].y >= q[1] &&
+                    wide_[j].y <= q[3];
+        if (!found) return false;
+    }
+    return true;
+}
+
+size_t SplatRasterizer::ResolveAdaptive(uint8_t* rgba, int maxRadius, double spacing) {
+    SpacingField uniform;
+    uniform.uniform = spacing;
+    return ResolveAdaptive(rgba, maxRadius, uniform);
+}
+
+size_t SplatRasterizer::ResolveAdaptive(uint8_t* rgba, int maxRadius, const SpacingField& spacing) {
     const int T = tile_;
     const size_t pixels = static_cast<size_t>(T) * static_cast<size_t>(T);
     if (dirtyMaxX_ < 0) {
@@ -327,6 +439,10 @@ size_t SplatRasterizer::ResolveAdaptive(uint8_t* rgba, int maxRadius) {
     }
     maxRadius = std::max(kRadius, maxRadius);
     const int search = AdaptiveSearch(maxRadius);
+    search_ = search;
+    // The anchors measured: those whose disc can reach the tile, and as far as the buffer lets their
+    // distance be measured (a wider pad: the groups of the strays reach farther, the same in every tile)
+    const int zone = std::max(maxRadius, pad_ - search);
     // Every anchor's 13-pixel disc, then the larger discs over them (the maximum key either way).
     best_.assign(pixels, 0);
     GatherDiscs(false, [&](size_t i, uint64_t key) { best_[i] = key; });
@@ -340,47 +456,25 @@ size_t SplatRasterizer::ResolveAdaptive(uint8_t* rgba, int maxRadius) {
         for (int px = x0; px <= x1; ++px) out[px] = std::max(out[px], key);
     };
     // First pass: the distance of every anchor to its kNeighbours-th nearest, once. The anchors
-    // with a disc larger than the 13-pixel one are kept for the passes after; the anchors on the
-    // tile give the median spacing of the tile.
+    // with a disc larger than the 13-pixel one are kept for the passes after.
     wide_.clear();
-    spacings_.clear();
-    size_t onTile = 0, dense = 0;
     for (int y = dirtyMinY_; y <= dirtyMaxY_; ++y) {
         const uint64_t* row = c + static_cast<size_t>(y) * P;
         for (int x = dirtyMinX_; x <= dirtyMaxX_; ++x) {
             if (row[x] == 0) continue;
             // The anchor's tile pixel; a disc that cannot reach the tile is skipped unmeasured.
             const int tx = x - pad_, ty = y - pad_;
-            if (tx < -maxRadius || ty < -maxRadius || tx >= T + maxRadius || ty >= T + maxRadius) continue;
-            const bool inTile = tx >= 0 && ty >= 0 && tx < T && ty < T;
-            onTile += inTile;
+            if (tx < -zone || ty < -zone || tx >= T + zone || ty >= T + zone) continue;
             // kNeighbours anchors in the 5 x 5 box around it are at most kGaplessSpacing away: the
             // 13-pixel disc, drawn already.
-            if (AnchorsIn(x - kRadius, y - kRadius, x + kRadius, y + kRadius) > kNeighbours) {
-                dense += inTile;
-                continue;
-            }
+            if (AnchorsIn(x - kRadius, y - kRadius, x + kRadius, y + kRadius) > kNeighbours) continue;
             const int kth = KthNeighbourSquared(x, y, search);
-            // Fewer than kNeighbours anchors within the search: more isolated than any measured.
-            if (inTile) spacings_.push_back(kth == 0 ? INT_MAX : kth);
             const int r = AdaptiveRadius(kth, maxRadius);
             if (r > kRadius) wide_.push_back({x, y, kth, r});
         }
     }
-    // The median spacing of the tile: the anchor in the middle of the anchors of the tile in order
-    // of distance. The dense ones, all at most kGaplessSpacing, come first (never measured), so
-    // when they are half or more of the tile the median is at most that, and the limit takes its
-    // floor. A tile without anchors on it (only the padding reaches it) has no median: no outlier.
-    if (onTile > 0) {
-        const size_t middle = onTile / 2;
-        int median = 0;
-        if (middle >= dense) {
-            const auto mid = spacings_.begin() + static_cast<std::ptrdiff_t>(middle - dense);
-            std::nth_element(spacings_.begin(), mid, spacings_.end());
-            median = *mid;
-        }
-        DemoteOutliers(OutlierLimitSquared(median));
-    }
+    // The strays: the limit is that of the cloud's spacing where each anchor is, the same in every tile
+    DemoteOutliers(spacing);
     // Second pass: the larger discs, over the 13-pixel ones.
     for (const WideDisc& w : wide_) {
         const int r = w.radius;

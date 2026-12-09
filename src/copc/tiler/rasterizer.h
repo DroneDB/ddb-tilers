@@ -25,6 +25,7 @@
 // Buffers are kept between tiles (one rasterizer per thread): no allocation in steady state.
 #pragma once
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -89,6 +90,21 @@ inline uint64_t SplatKey(float z, uint32_t rgba) noexcept {
     return (uint64_t{OrderableZ(z)} << 32) | rgba;
 }
 
+/// The spacing of the cloud at a zoom, in pixels, place by place (copc::tiler::Cloud::Spacings):
+/// samples every `step` pixels of the zoom's global pixel grid, so that a tile and the tiles next to
+/// it (and the 512 px tile of the zoom below over the same pixels) read the same sample at the same
+/// place. An anchor takes the nearest sample; `uniform` everywhere when there is none (step 0).
+struct SpacingField {
+    double uniform = 0;
+    int step = 0;
+    int64_t originX = 0, originY = 0;  // the global pixel of buffer pixel (0, 0)
+    int64_t firstX = 0, firstY = 0;    // the global sample (global pixel / step) of values[0]
+    int nx = 0, ny = 0;
+    std::vector<double> values;        // ny rows of nx samples
+
+    double At(int x, int y) const noexcept;
+};
+
 class SplatRasterizer {
 public:
     /// Disc radius: both discs lie within offsets -kRadius..kRadius of their anchor pixel.
@@ -141,47 +157,42 @@ public:
     /// isolated (nothing to join), else ceil(kSpacingToRadius x the distance), at most maxRadius.
     static int AdaptiveRadius(int kthSquared, int maxRadius) noexcept;
 
-    /// An outlier is a stray point: an anchor whose kNeighbours-th nearest anchor is more than
-    /// kOutlierSpacingRatio times the median of that distance over the anchors on the tile away
-    /// (the median counts at least kGaplessSpacing, that of a dense tile), and that has fewer than
-    /// kOutlierCompany anchors as isolated within its own distance (a sparse part of the cloud is
-    /// made of many). It is drawn at kRadius, not at the large disc its distance would give: a
-    /// blot over the cloud at the edge of a tree, in the middle of nothing.
+    /// An outlier is a stray point, drawn at kRadius instead of the large disc its distance would
+    /// give: a uniform blot beside a tree, in a gap of a canopy, beside the cloud. ResolveAdaptive
+    /// (DemoteOutliers) takes as one:
+    ///  - a candidate: an anchor whose kNeighbours-th nearest anchor is more than kOutlierSpacingRatio
+    ///    times the spacing of its place away (OutlierLimitSquared). A place where at least half the
+    ///    anchors around draw the 13-pixel disc is dense; elsewhere the spacing is the cloud's where the
+    ///    point is (copc::tiler::Cloud::Spacings, sampled on the global pixel grid of the zoom);
+    ///  - in a small group: the anchors with a larger disc are linked into groups, two when each is
+    ///    within the other's distance; a group of fewer than kStrayGroup anchors is always strays (a
+    ///    lone point or a few do not fill the gap they are in: it stays empty around a blot), and a
+    ///    larger one is strays when it spans no more than twice its widest distance (one blot) and no
+    ///    anchor with a larger disc of another group is on one of the four sides of the box its
+    ///    anchors were measured in (AdaptiveSearch): a clump beside the cloud, not a sparse surface.
+    /// Every threshold is the cloud's own: the spacing of the place, the distance of the point and of
+    /// the points around it, and kNeighbours. Nothing is the tile's: every tile of a zoom reads the
+    /// same spacing at the same place and the same anchors around a point, so tiles agree along their
+    /// edges (the median of each tile, which ddb-tilers 0.16.1 took, did not).
     ///
-    /// The ratio was measured on 36 to 40 tiles of 256 px each of five clouds, at the zoom the map
-    /// opens on the cloud at (fitted in 1000 px) and the 4 above (and the one below it, for the
-    /// lidar): odm/aukerman (odm_georeferenced_model.laz), the ODM clouds toledo and jwcate (sparse
-    /// at the high zooms, with discs of 30 px), bush (the same, 35 m wide) and one IGN LiDAR HD
-    /// tile (airborne, a lake of few returns), each drawn with the previous rule and with ratios 2,
-    /// 2.5, 3 and 4. On toledo / jwcate, where the discs larger than 13 pixels (45443 / 58545 on
-    /// those tiles) are the surface and none should go, a ratio takes down this share of them and
-    /// leaves this many pixels of the previous tile in a hole of at most 7 pixels, per 100000
-    /// opaque pixels:
-    ///   ratio 2:   0.09 % / 0.06 %, 32 / 41 pixels
-    ///   ratio 2.5: 0.02 % / 0.01 %,  8 / 16 pixels
-    ///   ratio 3:   0.00 % / 0.01 %,  0.3 / 9.7 pixels
-    ///   ratio 4:   0.01 % / 0.00 %,  0.8 / 0.2 pixels
-    /// On aukerman it takes down 51, 31, 21 and 12 of 11423 discs: those that stand alone, among
-    /// them 3 of the 26 discs of radius 6 or more at the zoom 20; the discs at the edge of a tree
-    /// within a few pixels of the others have company and stay (at the zoom 18 where the map opens
-    /// on it, none of the 312 discs of its 7 tiles is a stray: the limit of a dense tile is 11.3
-    /// pixels). 4 is the lowest ratio that leaves the sparse clouds as they were (a 512 px tile,
-    /// and the four 256 px tiles of the next zoom that cover the same pixels, also differ in at
-    /// most 0.06 % of their pixels, 0.02 % before).
+    /// A point whose kNeighbours-th neighbour is kOutlierSpacingRatio spacings away has
+    /// kOutlierSpacingRatio^2 (16) times fewer points around it than its place of the cloud: what the
+    /// eye takes for a point apart from it. The group and the sides tell a stray from a sparse part,
+    /// so the ratio only sets which anchors are asked. The rule was measured on 19 clouds (ODM and
+    /// other photogrammetry, airborne lidar of four providers, a street scan, a DTM and a DSM, water)
+    /// against the rule of 0.16.1: bench/outliers (README.md there).
     static constexpr double kOutlierSpacingRatio = 4.0;
-    /// The squared distance above which an anchor of a tile whose median squared distance is
-    /// medianSquared is a candidate: kOutlierSpacingRatio^2 x the median, which is at least
-    /// kGaplessSpacing^2 (the anchors of a dense tile all have the 13-pixel disc, and a point
-    /// farther than that from its neighbours is the one that stands out of them).
-    static double OutlierLimitSquared(int medianSquared) noexcept;
-    /// How many other anchors beyond OutlierLimitSquared(0) a candidate needs within its own
-    /// distance to be part of a sparse area and not a stray. A tile of a dense part and a sparse
-    /// part has the median of the dense part, and the limit alone takes the whole sparse part for
-    /// strays: 44 % of the pixels of a tile of bush at zoom 24 gone at ratio 4, and tiles that
-    /// disagree (a 512 px tile against the four 256 px tiles of the next zoom: 4500 to 26000 pixels
-    /// of the 4 million of toledo and bush, 51 and 5 before). With 2 the same tile loses 2 %, and
-    /// the disagreement is that of the previous rule on toledo.
-    static constexpr int kOutlierCompany = 2;
+    /// The squared distance above which an anchor is a candidate, for the spacing of the cloud where
+    /// it is (pixels): kOutlierSpacingRatio^2 x that spacing^2, the spacing taken as at least
+    /// kGaplessSpacing (where the points draw without gaps, its anchors all have the 13-pixel disc,
+    /// and the limit is that of such a dense place).
+    static double OutlierLimitSquared(double spacing) noexcept;
+    /// The size from which a group is a sparse part of the cloud and not a clump of strays (unless it
+    /// is a clump by its span). A candidate's own distance holds kNeighbours other anchors, so a group
+    /// of kNeighbours + 1 can be the candidate and its neighbours and nothing beyond them (points over
+    /// a tree); a surface, however sparse, goes on beyond the neighbours of any of its points and
+    /// links into a larger group. Derived from kNeighbours, not measured.
+    static constexpr int kStrayGroup = kNeighbours + 2;
 
     /// Starts a tile of tileSize x tileSize pixels drawn with `disc`. The anchor buffer covers
     /// the tile plus `pad` pixels on each side (at least kRadius: points anchored there still
@@ -216,12 +227,13 @@ public:
     /// r^2 around the anchor; for r = kRadius the 13-pixel disc): every pixel takes the maximum
     /// key of the discs covering it, independent of the order of the points. Where the anchors
     /// are at most kGaplessSpacing apart it draws what Resolve() draws with kDisc13. The outliers
-    /// of the tile (kOutlierSpacingRatio) keep the 13-pixel disc: the median is taken over the
-    /// anchors on the tile (not those of the padding, which the neighbouring tile counts in its
-    /// own), in pixels, so a tile and the tile next to it of the same density draw the same discs
-    /// along their edge. Needs Pad() >= AdaptivePad(maxRadius) for tiles that join their
-    /// neighbours.
-    size_t ResolveAdaptive(uint8_t* rgba, int maxRadius);
+    /// (kOutlierSpacingRatio, kStrayGroup) keep the 13-pixel disc; `spacing` is the spacing of the
+    /// cloud at the zoom in pixels where each anchor is (0: a cloud whose points draw without
+    /// gaps), the cloud's and not the tile's, so that tiles agree along their edges. Needs Pad() >=
+    /// AdaptivePad(maxRadius) for tiles that join their neighbours.
+    size_t ResolveAdaptive(uint8_t* rgba, int maxRadius, const SpacingField& spacing);
+    /// ResolveAdaptive with the same spacing everywhere
+    size_t ResolveAdaptive(uint8_t* rgba, int maxRadius, double spacing = 0);
 
 private:
     // The squared distance from anchor (x, y) to its kNeighbours-th nearest anchor within
@@ -233,13 +245,19 @@ private:
     void GatherDiscs(bool stamp, Emit&& emit) const;
     // The summed-area table of the anchors of the touched rectangle (counts_), and the number of
     // anchors in the box x0..x1, y0..y1 of the buffer (inclusive, clipped to the rectangle).
-    // CountSparse: the same table for the wide_ anchors whose squared distance exceeds minSquared.
     void CountAnchors();
-    void CountSparse(double minSquared);
-    void SumCounts();  // counts_ holds 0/1 per cell of the rectangle: turns it into the table
-    // Gives the anchors of wide_ that are strays (kthSquared above limitSquared, few of their own
-    // kind within their spacing) the radius kRadius.
-    void DemoteOutliers(double limitSquared);
+    void SumCounts(std::vector<uint32_t>& counts) const;  // 0/1 per cell of the rectangle: turns it into the table
+    // dense_: the same table for the anchors that draw the 13-pixel disc (more than kNeighbours others
+    // in the 5 x 5 box around), and the count of a table in a box
+    void CountDense();
+    int CountIn(const std::vector<uint32_t>& counts, int x0, int y0, int x1, int y1) const noexcept;
+    // Gives the anchors of wide_ that are strays (kthSquared above the limit of the spacing where
+    // they are, in a group of fewer than kStrayGroup such anchors) the radius kRadius.
+    void DemoteOutliers(const SpacingField& spacing);
+    // Whether anchors other than those of its group (root groupRoot) are on every side of anchor i of
+    // wide_, within the box of its distance: a point inside the cloud, not beside it
+    template <typename Root>
+    bool Enclosed(size_t i, size_t groupRoot, const Root& root) const;
     int AnchorsIn(int x0, int y0, int x1, int y1) const noexcept;
     // Zeroes the touched part of the anchor buffer for the next tile.
     void ClearAnchors() noexcept;
@@ -259,8 +277,14 @@ private:
     std::vector<uint64_t> centre_;  // padded_^2, all zero between tiles
     std::vector<uint64_t> best_;    // tile_^2: the maximum key per pixel of ResolveAdaptive
     std::vector<uint32_t> counts_;  // (touched width + 1) x (touched height + 1): CountAnchors
+    std::vector<uint32_t> dense_;   // the same size: CountDense
     std::vector<WideDisc> wide_;    // ResolveAdaptive's anchors with a larger disc (kept between tiles)
-    std::vector<int> spacings_;     // ResolveAdaptive's measured distances of the anchors on the tile
+    std::vector<size_t> group_;     // DemoteOutliers: the union-find parent of each anchor of wide_
+    std::vector<size_t> byX_;       // DemoteOutliers: the indices of wide_, by x
+    std::vector<uint8_t> candidate_;  // DemoteOutliers: whether each anchor of wide_ is beyond the limit
+    std::vector<int> groupSize_;    // DemoteOutliers: the size of each group, on its root
+    int search_ = 0;                // ResolveAdaptive: AdaptiveSearch(maxRadius)
+    std::vector<std::array<int, 5>> extent_;  // DemoteOutliers: min x, min y, max x, max y, widest distance squared
     int dirtyMinX_ = 0, dirtyMaxX_ = -1, dirtyMinY_ = 0, dirtyMaxY_ = -1;
     size_t points_ = 0;
 };

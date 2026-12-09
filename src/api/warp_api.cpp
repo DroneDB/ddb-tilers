@@ -96,7 +96,7 @@ extern "C" ddbtErr ddbtWarpRaster(const char* inputPath, const char* optionsJson
         if (!ddbt::api::PathExists(inputPath)) return Fail(DDBT_ERR_NOTFOUND, std::string(inputPath) + " does not exist");
         auto warped = ddbt::cog::warp::WarpRegion(inputPath, request);
         if (!warped.ok()) return Fail(ddbt::api::CodeOf(warped.status()), std::string(warped.status().message()));
-        const auto& w = *warped;
+        auto& w = *warped;
         json::Value o = json::Object();
         o.obj["width"] = json::Unsigned(w.width);
         o.obj["height"] = json::Unsigned(w.height);
@@ -113,15 +113,11 @@ extern "C" ddbtErr ddbtWarpRaster(const char* inputPath, const char* optionsJson
         if (w.nodata) o.obj["nodata"] = json::Number(*w.nodata);
         o.obj["alphaBand"] = json::Unsigned(static_cast<uint64_t>(w.alphaBand + 1));
         o.obj["sourceLevel"] = json::Unsigned(static_cast<uint64_t>(w.sourceLevel));
-        auto* pixels = static_cast<uint8_t*>(std::malloc(std::max<size_t>(1, w.pixels.size())));
-        if (pixels == nullptr) return Fail(DDBT_ERR_EXCEPTION, "Out of memory");
-        std::memcpy(pixels, w.pixels.data(), w.pixels.size());
-        if (const ddbtErr rc = ddbt::api::CopyOut(json::Dump(o, 0), outJson); rc != DDBT_ERR_NONE) {
-            std::free(pixels);
-            return rc;
-        }
-        *outPixels = pixels;
+        if (const ddbtErr rc = ddbt::api::CopyOut(json::Dump(o, 0), outJson); rc != DDBT_ERR_NONE) return rc;
+        // The samples are handed over in the buffer the warp wrote them to (std::malloc, freed with
+        // ddbtFree), not copied: a copy would hold the warp twice
         *outSize = w.pixels.size();
+        *outPixels = w.pixels.release();
         return DDBT_ERR_NONE;
     } catch (const std::bad_alloc&) {
         return Fail(DDBT_ERR_EXCEPTION, "Out of memory");

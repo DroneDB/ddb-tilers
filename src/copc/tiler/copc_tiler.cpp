@@ -697,6 +697,72 @@ constexpr int kAdaptiveMaxRadius = 32;
 // half of them), one level more is read: about twice the points decoded, within the budget.
 double ModernLodResolution(double res) { return res * SplatRasterizer::kGaplessSpacing; }
 
+// The scale of EPSG:3857 (its metres per unit of the cloud) at the centre of the cloud's footprint:
+// sqrt |det J| of the transform over a step of the cloud's spacing (geocentric: 1 / cos(latitude)).
+// 0 when it cannot be measured. The same for every tile of the cloud.
+double CentreScale(const Cloud& cloud) {
+    const auto& fp = cloud.footprint();
+    if (!fp) return 0;
+    const double my = (fp->minY + fp->maxY) / 2;
+    if (cloud.geocentric()) return std::cosh(my / 6378137.0);
+    double cx = (fp->minX + fp->maxX) / 2, cy = my;
+    if (cloud.toCloud().TransformPoints(&cx, &cy, nullptr, 1) != 0) return 0;
+    const double h = std::max(cloud.file().spacing() * 0.01, 1e-9);
+    double px[3] = {cx, cx + h, cx}, py[3] = {cy, cy, cy + h};
+    if (cloud.toMercator().TransformPoints(px, py, nullptr, 3) != 0) return 0;
+    const double det = ((px[1] - px[0]) * (py[2] - py[0]) - (px[2] - px[0]) * (py[1] - py[0])) / (h * h);
+    return std::isfinite(det) && det != 0 ? std::sqrt(std::fabs(det)) : 0;
+}
+
+// The pixels of the zoom's global grid between two samples of the spacing of the cloud: a column of
+// the octree at the levels a tile reads is a few hundred pixels wide, so samples this close find
+// every column the tile's anchors are in.
+constexpr int kSpacingStep = 32;
+
+// The spacing of the cloud where the anchors of a modern tile are (Cloud::Spacings, in pixels), at
+// the levels a tile of `res` metres per pixel reads, sampled on the zoom's global pixel grid
+// (SpacingField): the depth limit and the scale are taken at the centre of the cloud's footprint,
+// not of the tile, and the samples are at the same places for every tile of the zoom (and for a
+// 512 px tile and the four 256 px tiles of the next zoom over its pixels), so the stray points that
+// SplatRasterizer::ResolveAdaptive takes against it are the same in every tile. Uniform (the
+// cloud's median) for a geocentric cloud; 0 (the floor of the limit) when it cannot be measured.
+SpacingField CloudSpacing(const Cloud& cloud, const tile::compat::GlobalMercator& m, const Rect& tileBox, double res,
+                          int tileSize, int pad) {
+    SpacingField field;
+    const double scale = CentreScale(cloud);
+    if (scale <= 0) return field;
+    const int depthEnd = DepthEndForResolution(cloud.file().spacing() * scale, ModernLodResolution(res));
+    const auto spacings = cloud.Spacings(depthEnd);
+    field.uniform = spacings->median * scale / res;
+    if (cloud.geocentric() || spacings->columns.empty()) return field;
+    // The global pixel of buffer pixel (0, 0)
+    const double shift = m.originShift();
+    field.originX = std::llround((tileBox.minX + shift) / res) - pad;
+    field.originY = std::llround((shift - tileBox.maxY) / res) - pad;
+    const auto floorDiv = [](int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); };
+    const int64_t size = tileSize + 2 * pad;
+    field.step = kSpacingStep;
+    field.firstX = floorDiv(field.originX, kSpacingStep);
+    field.firstY = floorDiv(field.originY, kSpacingStep);
+    field.nx = static_cast<int>(floorDiv(field.originX + size, kSpacingStep) - field.firstX + 1);
+    field.ny = static_cast<int>(floorDiv(field.originY + size, kSpacingStep) - field.firstY + 1);
+    const size_t n = static_cast<size_t>(field.nx) * static_cast<size_t>(field.ny);
+    std::vector<double> xs(n), ys(n);
+    for (int j = 0; j < field.ny; ++j)
+        for (int i = 0; i < field.nx; ++i) {
+            const size_t k = static_cast<size_t>(j) * static_cast<size_t>(field.nx) + static_cast<size_t>(i);
+            xs[k] = static_cast<double>((field.firstX + i) * kSpacingStep) * res - shift;
+            ys[k] = shift - static_cast<double>((field.firstY + j) * kSpacingStep) * res;
+        }
+    cloud.toCloud().TransformPoints(xs.data(), ys.data(), nullptr, n);
+    field.values.resize(n);
+    for (size_t k = 0; k < n; ++k)
+        field.values[k] = std::isfinite(xs[k]) && std::isfinite(ys[k])
+                              ? spacings->At(xs[k], ys[k]) * scale / res
+                              : field.uniform;
+    return field;
+}
+
 // hybrid and modern differ in the depth limit, the ramp range, the disc and where it is anchored
 // (see copc_tiler.h); the window, the transform, the colours and the z-test are the same.
 void RenderSplat(const Cloud& cloud, const tile::compat::GlobalMercator& m, int tz, int tx, int tmsRow, int tileSize,
@@ -722,8 +788,13 @@ void RenderSplat(const Cloud& cloud, const tile::compat::GlobalMercator& m, int 
 
     // The anchors around the tile: those whose disc reaches it, and for modern the anchors that
     // set the radius of their discs (SplatRasterizer::AdaptivePad), so that a tile draws along its
-    // edges the discs its neighbours draw.
-    const int anchorPad = hybrid ? SplatRasterizer::kRadius : SplatRasterizer::AdaptivePad(kAdaptiveMaxRadius);
+    // edges the discs its neighbours draw, and one search farther: the groups of the stray points
+    // (SplatRasterizer::DemoteOutliers) are found over the anchors whose distance the pad lets the
+    // rasterizer measure: the tiles on the two sides of an edge see the groups near it the same
+    // way far more often (the tile disagreement of bench/outliers).
+    const int anchorPad = hybrid ? SplatRasterizer::kRadius
+                                 : SplatRasterizer::AdaptivePad(kAdaptiveMaxRadius) +
+                                       SplatRasterizer::AdaptiveSearch(kAdaptiveMaxRadius);
     const bool geo = cloud.geocentric();
     const kernels::Window window = ReadWindow(cloud, PadTile(tb, anchorPad, res));
 
@@ -803,7 +874,10 @@ void RenderSplat(const Cloud& cloud, const tile::compat::GlobalMercator& m, int 
     });
     // modern: discs that grow with the spacing of the points around them, so that a cloud zoomed
     // in past its density stays a surface instead of dots over the map.
-    info.opaque = hybrid ? s.splat.Resolve(rgba.data()) : s.splat.ResolveAdaptive(rgba.data(), kAdaptiveMaxRadius);
+    info.opaque = hybrid ? s.splat.Resolve(rgba.data())
+                         : s.splat.ResolveAdaptive(rgba.data(), kAdaptiveMaxRadius,
+                                                   CloudSpacing(cloud, m, Rect{tb.min.x, tb.min.y, tb.max.x, tb.max.y},
+                                                                res, tileSize, anchorPad));
     if (info.opaque == 0) info.blank = true;
 }
 
