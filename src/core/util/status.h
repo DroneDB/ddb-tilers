@@ -35,6 +35,8 @@ enum class StatusCode : uint8_t {
     kCancelled,
     kInternal,
     kNoSpace,           // the device is full (ENOSPC, ERROR_DISK_FULL): another try may succeed
+    kRefused,           // a valid request the input cannot honour: the same call never succeeds
+    kTooLarge,          // the result is larger than the caller allows
 };
 
 /// Name of a code ("IoError", ...).
@@ -91,6 +93,8 @@ Status Unsupported(std::string message);
 Status ResourceExhausted(std::string message);
 Status Cancelled(std::string message);
 Status InternalError(std::string message);
+Status Refused(std::string message);
+Status TooLarge(std::string message);
 
 /// I/O error from an OS error number: "<what>: <strerror> (errno N)". ENOENT maps to kNotFound.
 Status ErrnoStatus(std::string_view what, int err);

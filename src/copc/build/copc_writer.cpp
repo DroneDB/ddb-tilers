@@ -1,87 +1,21 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "copc/build/copc_writer.h"
 
-#include <lazperf/lazperf.hpp>
-
 #include <algorithm>
-#include <cstring>
-#include <exception>
 #include <functional>
 #include <unordered_map>
 
+#include "copc/build/las_bytes.h"
 #include "copc/build/morton.h"
 #include "copc/las/las_header.h"
 #include "core/io/out_file.h"
-#include "core/util/endian.h"
 
 namespace ddbt::copc::build {
 
 namespace {
 
-constexpr size_t kHeader14 = 375;
-constexpr size_t kVlrHeader = 54;
-constexpr size_t kEvlrHeader = 60;
-
-class Bytes {
-public:
-    std::vector<uint8_t> v;
-    template <typename T>
-    void Put(T x) {
-        const size_t n = v.size();
-        v.resize(n + sizeof(T));
-        StoreLE<T>(v.data() + n, x);
-    }
-    void PutStr(const std::string& s, size_t width) {
-        const size_t n = v.size();
-        v.resize(n + width, 0);
-        std::memcpy(v.data() + n, s.data(), std::min(s.size(), width));
-    }
-    void PutRaw(const void* p, size_t n) {
-        const uint8_t* b = static_cast<const uint8_t*>(p);
-        v.insert(v.end(), b, b + n);
-    }
-};
-
-void VlrHeader(Bytes& b, const std::string& user, uint16_t record, uint16_t length, const std::string& desc) {
-    b.Put<uint16_t>(0);
-    b.PutStr(user, 16);
-    b.Put<uint16_t>(record);
-    b.Put<uint16_t>(length);
-    b.PutStr(desc, 32);
-}
-
-std::vector<uint8_t> LazVlrPayload(int format, uint16_t eb) {
-    Bytes b;
-    b.Put<uint16_t>(3);  // layered chunked
-    b.Put<uint16_t>(0);  // arithmetic coder
-    b.Put<uint8_t>(3);
-    b.Put<uint8_t>(4);
-    b.Put<uint16_t>(3);
-    b.Put<uint32_t>(0);              // options
-    b.Put<uint32_t>(0xFFFFFFFFu);    // variable-size chunks
-    b.Put<int64_t>(-1);              // special EVLRs: none
-    b.Put<int64_t>(-1);
-    const uint16_t items = static_cast<uint16_t>(1 + (format >= 7 ? 1 : 0) + (eb ? 1 : 0));
-    b.Put<uint16_t>(items);
-    b.Put<uint16_t>(10);  // POINT14
-    b.Put<uint16_t>(30);
-    b.Put<uint16_t>(3);
-    if (format == 7) {
-        b.Put<uint16_t>(11);  // RGB14
-        b.Put<uint16_t>(6);
-        b.Put<uint16_t>(3);
-    } else if (format == 8) {
-        b.Put<uint16_t>(12);  // RGBNIR14
-        b.Put<uint16_t>(8);
-        b.Put<uint16_t>(3);
-    }
-    if (eb) {
-        b.Put<uint16_t>(14);  // BYTE14
-        b.Put<uint16_t>(eb);
-        b.Put<uint16_t>(3);
-    }
-    return std::move(b.v);
-}
+constexpr size_t kHeader14 = las::kHeaderSize14;
+constexpr size_t kEvlrHeader = las::kEvlrHeaderSize;
 
 struct NodeRec {
     int depth;
@@ -97,9 +31,9 @@ uint64_t MapKey(int depth, uint64_t prefix) { return (static_cast<uint64_t>(dept
 
 std::vector<uint8_t> CopcVlrBytes(const CopcHeaderFields& f, const Cube& cube, double spacing, uint64_t rootHierOffset,
                                   uint64_t rootHierSize, double gpsMin, double gpsMax, uint32_t* vlrCount) {
-    Bytes b;
+    ByteWriter b;
     uint32_t n = 0;
-    VlrHeader(b, "copc", 1, 160, "COPC info VLR");
+    AppendVlrHeader(b, "copc", 1, 160, "COPC info VLR");
     b.Put<double>(cube.center[0]);
     b.Put<double>(cube.center[1]);
     b.Put<double>(cube.center[2]);
@@ -111,19 +45,17 @@ std::vector<uint8_t> CopcVlrBytes(const CopcHeaderFields& f, const Cube& cube, d
     b.Put<double>(gpsMax);
     for (int i = 0; i < 11; ++i) b.Put<uint64_t>(0);
     ++n;
-    const std::vector<uint8_t> laz = LazVlrPayload(f.format, f.extraBytes);
-    VlrHeader(b, "laszip encoded", 22204, static_cast<uint16_t>(laz.size()), "lazperf variant");
-    b.PutRaw(laz.data(), laz.size());
+    AppendLazVlr(b, f.format, f.extraBytes);
     ++n;
     // Sizes beyond a VLR are refused by CheckHeaderFields.
     if (!f.wkt.empty() && f.wkt.size() + 1 <= kMaxVlrPayload) {
-        VlrHeader(b, "LASF_Projection", 2112, static_cast<uint16_t>(f.wkt.size() + 1), "");
+        AppendVlrHeader(b, "LASF_Projection", 2112, static_cast<uint16_t>(f.wkt.size() + 1), "");
         b.PutRaw(f.wkt.data(), f.wkt.size());
         b.Put<uint8_t>(0);
         ++n;
     }
     if (!f.extraBytesVlr.empty() && f.extraBytesVlr.size() <= kMaxVlrPayload) {
-        VlrHeader(b, "LASF_Spec", 4, static_cast<uint16_t>(f.extraBytesVlr.size()), "");
+        AppendVlrHeader(b, "LASF_Spec", 4, static_cast<uint16_t>(f.extraBytesVlr.size()), "");
         b.PutRaw(f.extraBytesVlr.data(), f.extraBytesVlr.size());
         ++n;
     }
@@ -137,7 +69,7 @@ struct CopcWriter::State {
     uint32_t vlrCount = 0;
     uint64_t pointDataOffset = 0;
     std::vector<NodeRec> nodes;
-    std::vector<lazperf::chunk> chunkTable;
+    LazPointData data;
     uint64_t points = 0;
 };
 
@@ -170,8 +102,7 @@ Expected<std::unique_ptr<CopcWriter>> CopcWriter::Create(const std::string& path
     DDBT_ASSIGN_OR_RETURN(s.out, io::OutFile::Create(path, o));
     const std::vector<uint8_t> vlrs = CopcVlrBytes(fields, Cube{}, 0, 0, 0, 0, 0, &s.vlrCount);
     s.pointDataOffset = kHeader14 + vlrs.size();
-    std::vector<uint8_t> zeros(s.pointDataOffset + 8, 0);
-    DDBT_TRY(s.out.Append(zeros));
+    DDBT_TRY(s.data.Begin(s.out, s.pointDataOffset));
     return w;
 }
 
@@ -183,9 +114,8 @@ Status CopcWriter::AddNode(int depth, uint64_t prefix, uint32_t count, std::span
     }
     if (chunk.size() > static_cast<size_t>(INT32_MAX)) return OverflowError("COPC node chunk larger than 2 GiB");
     const uint64_t off = s.out.Tell();
-    DDBT_TRY(s.out.Append(chunk));
+    DDBT_TRY(s.data.Append(s.out, count, chunk));
     s.nodes.push_back({depth, prefix, off, static_cast<int32_t>(chunk.size()), static_cast<int32_t>(count)});
-    s.chunkTable.push_back({count, chunk.size()});
     s.points += count;
     return Status();
 }
@@ -194,19 +124,8 @@ Status CopcWriter::Finish(const CopcFinalInfo& info, CopcWriteStats* stats) {
     State& s = *s_;
     const CopcHeaderFields& f = s.f;
     // Chunk table.
-    const uint64_t tableOffset = s.out.Tell();
-    {
-        Bytes b;
-        b.Put<uint32_t>(0);
-        b.Put<uint32_t>(static_cast<uint32_t>(s.chunkTable.size()));
-        try {
-            lazperf::compress_chunk_table([&b](const unsigned char* p, size_t n) { b.PutRaw(p, n); }, s.chunkTable,
-                                          true);
-        } catch (const std::exception& e) {
-            return InternalError(std::string("LAZ chunk table: ") + e.what());
-        }
-        DDBT_TRY(s.out.Append(b.v));
-    }
+    DDBT_ASSIGN_OR_RETURN(const std::vector<uint8_t> table, s.data.TableBytes());
+    DDBT_TRY(s.data.Finish(s.out, table));
     // Hierarchy.
     std::unordered_map<uint64_t, size_t> index;
     index.reserve(s.nodes.size() * 2);
@@ -241,7 +160,7 @@ Status CopcWriter::Finish(const CopcFinalInfo& info, CopcWriteStats* stats) {
         uint64_t offset;
         int32_t bytes;
     };
-    auto entryBytes = [&](Bytes& b, const NodeRec& n, uint64_t off, int32_t bytes, int32_t count) {
+    auto entryBytes = [&](ByteWriter& b, const NodeRec& n, uint64_t off, int32_t bytes, int32_t count) {
         uint32_t x, y, z;
         MortonDecode(n.prefix, x, y, z);
         b.Put<int32_t>(n.depth);
@@ -254,7 +173,7 @@ Status CopcWriter::Finish(const CopcFinalInfo& info, CopcWriteStats* stats) {
     };
     Status err;
     std::function<PageRef(size_t)> emitPage = [&](size_t rootIdx) -> PageRef {
-        Bytes page;
+        ByteWriter page;
         const NodeRec& root = s.nodes[rootIdx];
         entryBytes(page, root, root.offset, root.bytes, root.count);
         const int stop = root.depth + kLevelBreak;
@@ -283,12 +202,8 @@ Status CopcWriter::Finish(const CopcFinalInfo& info, CopcWriteStats* stats) {
     DDBT_TRY(err);
     const uint64_t hierEnd = s.out.Tell();
     {
-        Bytes e;
-        e.Put<uint16_t>(0);
-        e.PutStr("copc", 16);
-        e.Put<uint16_t>(1000);
-        e.Put<uint64_t>(hierEnd - hierStart);
-        e.PutStr("EPT Hierarchy", 32);
+        ByteWriter e;
+        AppendEvlrHeader(e, "copc", 1000, hierEnd - hierStart, "EPT Hierarchy");
         DDBT_TRY(s.out.WriteAt(evlrOffset, e.v));
     }
     // VLRs with the root page, header, chunk table offset.
@@ -297,47 +212,34 @@ Status CopcWriter::Finish(const CopcFinalInfo& info, CopcWriteStats* stats) {
                                                    static_cast<uint64_t>(rootPage.bytes), info.gpsTimeMin, info.gpsTimeMax,
                                                    &vlrCount);
     if (kHeader14 + vlrs.size() != s.pointDataOffset) return InternalError("COPC VLR area changed size");
-    Bytes h;
-    h.PutStr("LASF", 4);
-    h.Put<uint16_t>(f.fileSourceId);
-    h.Put<uint16_t>(static_cast<uint16_t>(f.globalEncoding | (1u << 4)));
-    h.PutRaw(f.projectId.data(), 16);
-    h.Put<uint8_t>(1);
-    h.Put<uint8_t>(4);
-    h.PutStr(f.systemId, 32);
-    h.PutStr(f.software, 32);
-    h.Put<uint16_t>(f.creationDoy);
-    h.Put<uint16_t>(f.creationYear);
-    h.Put<uint16_t>(static_cast<uint16_t>(kHeader14));
-    h.Put<uint32_t>(static_cast<uint32_t>(s.pointDataOffset));
-    h.Put<uint32_t>(vlrCount);
-    h.Put<uint8_t>(static_cast<uint8_t>(f.format | 0x80));
-    h.Put<uint16_t>(static_cast<uint16_t>((f.format == 8 ? 38 : f.format == 7 ? 36 : 30) + f.extraBytes));
-    h.Put<uint32_t>(0);  // legacy count: 0 for formats 6-10
-    for (int i = 0; i < 5; ++i) h.Put<uint32_t>(0);
-    for (size_t a = 0; a < 3; ++a) h.Put<double>(f.scale[a]);
-    for (size_t a = 0; a < 3; ++a) h.Put<double>(f.offset[a]);
-    for (size_t a = 0; a < 3; ++a) {
-        h.Put<double>(info.max[a]);
-        h.Put<double>(info.min[a]);
-    }
-    h.Put<uint64_t>(0);  // waveform data
-    h.Put<uint64_t>(evlrOffset);
-    h.Put<uint32_t>(1);
-    h.Put<uint64_t>(s.points);
-    for (size_t i = 0; i < 15; ++i) h.Put<uint64_t>(info.pointsByReturn[i]);
-    if (h.v.size() != kHeader14) return InternalError("LAS 1.4 header is not 375 bytes");
-    DDBT_TRY(s.out.WriteAt(0, h.v));
+    Las14Header h;
+    h.fileSourceId = f.fileSourceId;
+    h.globalEncoding = static_cast<uint16_t>(f.globalEncoding | las::kGlobalEncodingWkt);
+    h.projectId = f.projectId;
+    h.systemId = f.systemId;
+    h.software = f.software;
+    h.creationDoy = f.creationDoy;
+    h.creationYear = f.creationYear;
+    h.pointDataOffset = static_cast<uint32_t>(s.pointDataOffset);
+    h.vlrCount = vlrCount;
+    h.format = f.format;
+    h.extraBytes = f.extraBytes;
+    h.scale = f.scale;
+    h.offset = f.offset;
+    h.min = info.min;
+    h.max = info.max;
+    h.evlrOffset = evlrOffset;
+    h.evlrCount = 1;
+    h.points = s.points;
+    h.pointsByReturn = info.pointsByReturn;
+    DDBT_TRY(s.out.WriteAt(0, Las14HeaderBytes(h)));
     DDBT_TRY(s.out.WriteAt(kHeader14, vlrs));
-    uint8_t to[8];
-    StoreLE<uint64_t>(to, tableOffset);
-    DDBT_TRY(s.out.WriteAt(s.pointDataOffset, to));
     const uint64_t size = s.out.Size();
     DDBT_TRY(s.out.Finish());
     if (stats) {
         stats->points = s.points;
         stats->nodes = s.nodes.size();
-        stats->chunks = s.chunkTable.size();
+        stats->chunks = s.data.chunks();
         stats->pages = pages;
         stats->fileSize = size;
         stats->maxDepth = maxDepth;

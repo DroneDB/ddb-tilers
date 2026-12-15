@@ -125,6 +125,13 @@ struct SynthNode {
     uint32_t count = 0;            // 0: a node without points
 };
 
+/// A VLR or EVLR of a synthetic COPC beyond the ones every COPC has.
+struct SynthRecord {
+    std::string user;
+    uint16_t record = 0;
+    std::vector<uint8_t> payload;
+};
+
 struct SynthCopc {
     int format = 7;
     int extraBytes = 0;
@@ -135,6 +142,9 @@ struct SynthCopc {
     double spacing = 1;
     int pageDepth = 0;
     std::string wkt;
+    std::vector<SynthRecord> vlrs;   // after the WKT
+    std::vector<SynthRecord> evlrs;  // after the hierarchy
+    uint32_t lazOptions = 0;         // the options word of the LAZ VLR (a COPC of another writer may set bits)
     std::vector<SynthNode> nodes;
 };
 
@@ -176,7 +186,7 @@ inline std::vector<uint8_t> BuildCopcBytes(const SynthCopc& s) {
     laz.push_back(3);
     laz.push_back(4);
     Append<uint16_t>(laz, 3);
-    Append<uint32_t>(laz, 0);
+    Append<uint32_t>(laz, s.lazOptions);
     Append<uint32_t>(laz, 0xFFFFFFFFu);
     Append<int64_t>(laz, -1);
     Append<int64_t>(laz, -1);
@@ -193,7 +203,8 @@ inline std::vector<uint8_t> BuildCopcBytes(const SynthCopc& s) {
         w.push_back(0);
         addVlr("LASF_Projection", 2112, w);
     }
-    Put<uint32_t>(f, 100, s.wkt.empty() ? 2u : 3u);
+    for (const SynthRecord& r : s.vlrs) addVlr(r.user.c_str(), r.record, r.payload);
+    Put<uint32_t>(f, 100, static_cast<uint32_t>(2 + (s.wkt.empty() ? 0 : 1) + s.vlrs.size()));
     Put<uint32_t>(f, 96, static_cast<uint32_t>(f.size()));
     Append<int64_t>(f, -1);  // chunk table offset (none)
 
@@ -259,8 +270,16 @@ inline std::vector<uint8_t> BuildCopcBytes(const SynthCopc& s) {
     f.insert(f.end(), root.begin(), root.end());
     for (auto& [k, page] : children) f.insert(f.end(), page.begin(), page.end());
     Put<uint64_t>(f, evlrAt + 20, f.size() - evlrAt - 60);
+    for (const SynthRecord& r : s.evlrs) {
+        const size_t at = f.size();
+        f.resize(at + 60, 0);
+        std::strncpy(reinterpret_cast<char*>(f.data() + at + 2), r.user.c_str(), 16);
+        Put<uint16_t>(f, at + 18, r.record);
+        Put<uint64_t>(f, at + 20, r.payload.size());
+        f.insert(f.end(), r.payload.begin(), r.payload.end());
+    }
     Put<uint64_t>(f, 235, evlrAt);
-    Put<uint32_t>(f, 243, 1);
+    Put<uint32_t>(f, 243, static_cast<uint32_t>(1 + s.evlrs.size()));
 
     Put<double>(f, infoAt + 0, s.center[0]);
     Put<double>(f, infoAt + 8, s.center[1]);

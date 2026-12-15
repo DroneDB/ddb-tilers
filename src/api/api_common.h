@@ -36,7 +36,7 @@ bool NullOrBlank(const char* s) noexcept;
 /// The code of a tile error.
 ddbtErr CodeOf(cog::tiler::TileErrorCode code) noexcept;
 /// The code of a failed Status: invalid argument, not found, unsupported (not implemented),
-/// cancelled; anything else is DDBT_ERR_EXCEPTION.
+/// cancelled, refused, too large, no space; anything else is DDBT_ERR_EXCEPTION.
 ddbtErr CodeOf(const Status& status) noexcept;
 
 /// Whether the UTF-8 path exists (no exception).

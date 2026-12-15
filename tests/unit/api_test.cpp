@@ -37,7 +37,7 @@
 
 TEST(Api, Version) {
     const std::string v = ddbtVersion();
-    EXPECT_EQ(v, "0.16.2");
+    EXPECT_EQ(v, "0.17.0");
 }
 
 TEST(Api, LastErrorIsEmptyWhenNothingFailed) {
@@ -105,7 +105,7 @@ TEST(Api, CpuInfoIsJsonWithTheDispatchTarget) {
     EXPECT_NE(s.find("\"dispatchTarget\":\""), std::string::npos) << s;
     EXPECT_NE(s.find("\"compiledTargets\":["), std::string::npos) << s;
     EXPECT_NE(s.find("\"supportedTargets\":["), std::string::npos) << s;
-    EXPECT_NE(s.find("\"version\":\"0.16.2\""), std::string::npos) << s;
+    EXPECT_NE(s.find("\"version\":\"0.17.0\""), std::string::npos) << s;
     EXPECT_EQ(ddbtCpuInfo(nullptr), DDBT_ERR_INVALIDARGS);
 }
 
@@ -1649,6 +1649,117 @@ TEST(HostApi, BuildCopc2ReportsProgressToOne) {
     log.ExpectMonotonicTo1({"planning", "reading", "building", "writing"});
     EXPECT_TRUE(std::filesystem::exists(out));
     EXPECT_EQ(ddbtBuildCopc2("", out.c_str(), nullptr, &ProgressLog::Record, &log), DDBT_ERR_INVALIDARGS);
+    std::filesystem::remove_all(dir);
+}
+
+namespace {
+
+// ddbtClipCopc of `in` to `out` with `options`; stopAt: the call of the progress callback that stops it (0: never)
+struct ClipCall {
+    ddbtErr code = DDBT_ERR_NONE;
+    json::Value result;
+    std::vector<double> fractions;
+    std::string error;
+};
+
+ClipCall ClipCopcCall(const std::string& in, const std::string& out, const std::string& options, size_t stopAt = 0) {
+    struct Probe {
+        std::vector<double>* fractions;
+        size_t stopAt;
+    };
+    ClipCall call;
+    Probe probe{&call.fractions, stopAt};
+    char* json = nullptr;
+    call.code = ddbtClipCopc(
+        in.c_str(), out.c_str(), options.c_str(),
+        [](double fraction, void* userData) {
+            auto* p = static_cast<Probe*>(userData);
+            p->fractions->push_back(fraction);
+            return p->stopAt != 0 && p->fractions->size() >= p->stopAt ? 1 : 0;
+        },
+        &probe, &json);
+    call.error = ddbtLastError();
+    if (json != nullptr) {
+        if (auto v = ::ddbt::cog::tiler::json::Parse(json)) call.result = *v;
+        ddbtFree(json);
+    }
+    return call;
+}
+
+}  // namespace
+
+TEST(HostApi, ClipCopcRefusesBadOptionsAndReportsItsCodes) {
+    namespace syn = ddbt::copc::testing;
+    const auto dir = ApiScratch("clip-copc");
+    const std::string las = (dir / "in.laz").string(), copc = (dir / "in.copc.laz").string(), out = (dir / "clip.laz").string();
+    syn::SynthLas s;
+    s.format = 6;
+    s.minor = 4;
+    s.laz = true;
+    syn::FillRandom(s, 20000, 11);
+    ASSERT_TRUE(syn::WriteBytes(las, syn::BuildLasBytes(s)));
+    ASSERT_EQ(ddbtBuildCopc(las.c_str(), copc.c_str(), R"({"metadata": false})"), DDBT_ERR_NONE) << ddbtLastError();
+    const std::vector<std::string> before = [&] {
+        std::vector<std::string> names;
+        for (const auto& e : std::filesystem::directory_iterator(dir)) names.push_back(e.path().filename().string());
+        std::sort(names.begin(), names.end());
+        return names;
+    }();
+
+    const std::string box = R"({"center": [500000, 4000000, 0], "axes": [[20000, 0, 0], [0, 20000, 0], [0, 0, 20000]]})";
+    const std::string far = R"({"center": [0, 0, 0], "axes": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]})";
+    const std::string boxes = R"("boxes": [)" + box + "]";
+    std::string sixtyFive = "[" + box;
+    for (int i = 0; i < 64; ++i) sixtyFive += ", " + box;
+    sixtyFive += "]";
+    for (const std::string& bad : std::vector<std::string>{
+             "", "[1]", "not json", "{}", R"({"keep": "inside"})", "{" + boxes + "}",
+             R"({"keep": "up", )" + boxes + "}", R"({"keep": "inside", "match": "some", )" + boxes + "}",
+             R"({"keep": "inside", "boxes": []})", R"({"keep": "inside", "boxes": {}})",
+             R"({"keep": "inside", "boxes": )" + sixtyFive + "}",
+             R"({"keep": "inside", "boxes": [{"center": [0, 0, 0]}]})",
+             R"({"keep": "inside", "boxes": [{"axes": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}]})",
+             R"({"keep": "inside", "boxes": [{"center": [0, 0], "axes": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}]})",
+             R"({"keep": "inside", "boxes": [{"center": [0, 0, 0], "axes": [[1, 0, 0], [0, 1, 0]]}]})",
+             R"({"keep": "inside", "boxes": [{"center": [0, 0, 0], "axes": [[1, 0, 0], [0, 0, 0], [0, 0, 1]]}]})",
+             R"({"keep": "inside", "boxes": [{"center": [0, 0, 0], "axes": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "angle": 1}]})",
+             R"({"keep": "inside", "overwrite": true, )" + boxes + "}", R"({"keep": "inside", "maxBytes": -1, )" + boxes + "}",
+             R"({"keep": "inside", "maxBytes": "1", )" + boxes + "}", R"({"keep": "inside", "threads": -1, )" + boxes + "}"})
+        EXPECT_EQ(ClipCopcCall(copc, out, bad).code, DDBT_ERR_INVALIDARGS) << bad;
+    char* json = nullptr;
+    EXPECT_EQ(ddbtClipCopc("", out.c_str(), "{}", nullptr, nullptr, &json), DDBT_ERR_INVALIDARGS);
+    EXPECT_EQ(ddbtClipCopc(copc.c_str(), nullptr, "{}", nullptr, nullptr, &json), DDBT_ERR_INVALIDARGS);
+    EXPECT_EQ(ddbtClipCopc(copc.c_str(), out.c_str(), "{}", nullptr, nullptr, nullptr), DDBT_ERR_INVALIDARGS);
+    EXPECT_EQ(ClipCopcCall(copc, copc, R"({"keep": "inside", )" + boxes + "}").code, DDBT_ERR_INVALIDARGS) << "the input is not the output";
+    EXPECT_EQ(ClipCopcCall((dir / "missing.copc.laz").string(), out, R"({"keep": "inside", )" + boxes + "}").code, DDBT_ERR_NOTFOUND);
+
+    // The codes of a clip that does not write, and no file after any of them.
+    const ClipCall nothing = ClipCopcCall(copc, out, R"({"keep": "inside", "boxes": [)" + far + "]}");
+    EXPECT_EQ(nothing.code, DDBT_ERR_REFUSED);
+    EXPECT_EQ(nothing.error, "No point of the cloud matches the clip volumes.");
+    const ClipCall everything = ClipCopcCall(copc, out, R"({"keep": "outside", "boxes": [)" + box + "]}");
+    EXPECT_EQ(everything.code, DDBT_ERR_REFUSED);
+    EXPECT_EQ(everything.error, "Every point of the cloud matches the clip volumes: nothing is left to export.");
+    const ClipCall tooLarge = ClipCopcCall(copc, out, R"({"keep": "inside", "maxBytes": 1000, "threads": 2, )" + boxes + "}");
+    EXPECT_EQ(tooLarge.code, DDBT_ERR_TOO_LARGE);
+    EXPECT_EQ(DDBT_ERR_TOO_LARGE, 101);
+    const ClipCall stopped = ClipCopcCall(copc, out, R"({"keep": "inside", )" + boxes + "}", 2);
+    EXPECT_EQ(stopped.code, DDBT_ERR_CANCELED);
+    EXPECT_EQ(stopped.fractions.size(), 2u);
+    EXPECT_EQ(ddbtLastError(), std::string("Canceled"));
+    std::vector<std::string> after;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) after.push_back(e.path().filename().string());
+    std::sort(after.begin(), after.end());
+    EXPECT_EQ(after, before);
+
+    // A clip: the report holds what was written, and the file is the one reported.
+    const ClipCall done = ClipCopcCall(copc, out, R"({"keep": "inside", "match": "all", "threads": 3, )" + boxes + "}");
+    ASSERT_EQ(done.code, DDBT_ERR_NONE) << done.error;
+    EXPECT_EQ(Num(done.result, "sourcePoints"), 20000);
+    EXPECT_EQ(Num(done.result, "points"), 20000);
+    EXPECT_EQ(Num(done.result, "bytes"), static_cast<double>(std::filesystem::file_size(out)));
+    EXPECT_EQ(done.fractions.front(), 0.0);
+    EXPECT_DOUBLE_EQ(done.fractions.back(), 1.0);
     std::filesystem::remove_all(dir);
 }
 

@@ -754,6 +754,70 @@ TEST(CopcBuildExtraBytes, TheWriterRefusesAnArrayDescriptor) {
     EXPECT_TRUE(CheckHeaderFields(f).ok());
 }
 
+// The bytes of a COPC are those the readers in the field were tested against, and the byte
+// builders of the writer are shared with other LAZ writers: fixed fields and chunks (the nodes
+// of five levels, with a hierarchy page of its own) give the same file as before.
+TEST(CopcBuildWriter, BytesDoNotChange) {
+    const std::string dir = TempDir();
+    CopcHeaderFields f;
+    f.format = 7;
+    f.extraBytes = 3;
+    f.scale = {0.01, 0.01, 0.001};
+    f.offset = {500000, 4000000, 12.5};
+    f.fileSourceId = 9;
+    f.globalEncoding = 1;
+    for (size_t i = 0; i < 16; ++i) f.projectId[i] = static_cast<uint8_t>(i * 3);
+    f.systemId = "system";
+    f.software = "software";
+    f.creationDoy = 17;
+    f.creationYear = 2026;
+    f.wkt = "PROJCS[\"test\"]";
+    copc::testing::SynthExtraBytes scalar;
+    scalar.dataType = 3;
+    scalar.name = "count";
+    copc::testing::AppendExtraBytesDescriptor(f.extraBytesVlr, scalar);
+
+    const std::string path = dir + "/golden.copc.laz";
+    auto w = CopcWriter::Create(path, f);
+    ASSERT_TRUE(w.ok()) << w.status().ToString();
+    uint32_t serial = 0;
+    auto add = [&](int depth, uint64_t prefix) {
+        const uint32_t count = 1 + serial % 5;
+        std::vector<uint8_t> chunk(7 + serial % 11);
+        for (size_t i = 0; i < chunk.size(); ++i) chunk[i] = static_cast<uint8_t>(serial * 31 + i);
+        ++serial;
+        ASSERT_TRUE((*w)->AddNode(depth, prefix, count, chunk).ok());
+    };
+    add(0, 0);
+    for (int depth = 1; depth <= 3; ++depth) {
+        const uint64_t cells = uint64_t{1} << (3 * depth);
+        for (uint64_t prefix = 0; prefix < cells; ++prefix) add(depth, prefix);
+    }
+    add(4, 0);
+    for (uint64_t c = 0; c < 8; ++c) {
+        add(5, c);
+        for (uint64_t d = 0; d < 8; ++d) add(6, c * 8 + d);
+    }
+    CopcFinalInfo info;
+    info.min = {499990.5, 3999990.25, 10.125};
+    info.max = {500010.5, 4000010.25, 20.125};
+    info.pointsByReturn[0] = 11;
+    info.pointsByReturn[3] = 5;
+    info.cube.center = {500000, 4000000, 15};
+    info.cube.halfSize = 64;
+    info.spacing = 0.5;
+    info.gpsTimeMin = 1.5;
+    info.gpsTimeMax = 2.5;
+    ASSERT_TRUE((*w)->Finish(info).ok());
+
+    const std::vector<uint8_t> bytes = ReadBytes(path);
+    uint64_t hash = 1469598103934665603ull;
+    for (const uint8_t b : bytes) hash = (hash ^ b) * 1099511628211ull;
+    EXPECT_EQ(bytes.size(), 30240u);
+    EXPECT_EQ(hash, 14358174774946883577ull);
+    fs::remove_all(dir);
+}
+
 // RealityCapture stores a cloud's coordinates over the whole int32 range (-(2^31 - 1) to 2^31 - 1)
 // with a scale and offset of its own, and writes header bounds computed back from those integers
 // (int * scale + offset): divided again, one is a rounding error past 2^31 - 1 ((max - offset) /

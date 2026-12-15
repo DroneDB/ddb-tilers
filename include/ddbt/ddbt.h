@@ -49,7 +49,9 @@ typedef enum ddbtErr
                                       exist or that the raster cannot compute): the same call never
                                       succeeds (libddb's RefusedArgumentException) */
     DDBT_ERR_NO_SPACE = 9,         /* the device is full: the same call may succeed once there is room */
-    DDBT_ERR_NOT_IMPLEMENTED = 100 /* the feature is not implemented (yet) */
+    DDBT_ERR_NOT_IMPLEMENTED = 100, /* the feature is not implemented (yet) */
+    DDBT_ERR_TOO_LARGE = 101        /* the result would be larger than the limit the caller gave: the same call
+                                       never succeeds (ddbtClipCopc maxBytes) */
 } ddbtErr;
 
 /** Library version, "major.minor.patch": never NULL, static storage. */
@@ -347,9 +349,9 @@ static inline double ddbtAlphaOpaqueValue(double maximum)
     return opaque;
 }
 
-/** Called by ddbtRasterStatistics on the calling thread before the pass, between its chunks of blocks
- * and at its end, with the fraction done (0 to 1). Returns 0 to go on, anything else to stop the pass
- * (which then fails with DDBT_ERR_CANCELED). */
+/** Called by ddbtRasterStatistics and ddbtClipCopc on the calling thread, never concurrently, before the
+ * pass, between its units of work (chunks of blocks, nodes) and at its end, with the fraction done (0 to
+ * 1). Returns 0 to go on, anything else to stop the pass (which then fails with DDBT_ERR_CANCELED). */
 typedef int (*ddbtKeepGoingCallback)(double fraction, void *userData);
 
 /** The exact statistics of bands of a raster: one pass over every pixel of the full resolution (no
@@ -438,6 +440,36 @@ DDBT_API ddbtErr ddbtBuildCopc(const char *inputPath, const char *outputPath, co
  * @param userData passed to progress */
 DDBT_API ddbtErr ddbtBuildCopc2(const char *inputPath, const char *outputPath, const char *optionsJson,
                                 ddbtProgressCallback progress, void *userData);
+
+/** Cuts a plain LAZ file out of a COPC: the points inside (or outside) boxes, at full resolution
+ * (every level of detail), as LAS 1.4 compressed as LAZ with the point format, scale, offset, global
+ * encoding, CRS records, extra-bytes descriptors, system identifier, generating software and
+ * creation date of the COPC, and a header that holds the point count, the points by return and the
+ * bounds of the points written; no COPC info and no hierarchy. Every field of a written point
+ * (extra bytes included) is the one of the COPC. The output appears whole (temporary + rename) at
+ * outputPath, which is replaced; on any failure nothing is left.
+ * A point p is inside a box of centre c and edges a1, a2, a3 when |(p - c) . ai| <= |ai|^2 / 2 for
+ * each i, in double precision on the scaled coordinates (X * scale + offset).
+ * optionsJson: {"keep": "inside" | "outside" (required), "match": "any" (inside at least one box) |
+ * "all" (inside every box; "any"), "boxes": [{"center": [x, y, z], "axes": [[x, y, z], [x, y, z],
+ * [x, y, z]]}, ...] (required: 1 to 64 boxes, finite numbers in the coordinates of the COPC, each edge
+ * with its full length and a length), "maxBytes" (optional: no limit; a whole number of bytes), "threads"
+ * (threads of the pass, the calling thread one of them; 0 or absent = the shared pool)}. An unknown
+ * option is refused. The output is the same bytes whatever the number of threads.
+ * outJson: {"points" (written), "sourcePoints" (in the COPC), "bytes" (size of the file)}.
+ * Codes: DDBT_ERR_INVALIDARGS for a bad argument or option, DDBT_ERR_NOTFOUND for an input that does not
+ * exist, DDBT_ERR_REFUSED when no point is written ("No point of the cloud matches the clip volumes."
+ * for the points inside; "Every point of the cloud matches the clip volumes: nothing is left to export."
+ * for the points outside) or when the points outside are all the points ("No point of the cloud matches
+ * the clip volumes."), DDBT_ERR_TOO_LARGE when the file would take more than maxBytes, DDBT_ERR_NO_SPACE
+ * when the disk is full, DDBT_ERR_CANCELED when progress stopped the clip.
+ * @param progress NULL to never stop. Called on the calling thread, never concurrently, before the clip and
+ *                 after each level-of-detail node, with the fraction of the points of the COPC read (0 to 1);
+ *                 a non-zero return stops the clip at the next node (DDBT_ERR_CANCELED)
+ * @param userData passed to progress
+ * @param outJson receives a NUL-terminated string; release it with ddbtFree */
+DDBT_API ddbtErr ddbtClipCopc(const char *inputPath, const char *outputPath, const char *optionsJson,
+                              ddbtKeepGoingCallback progress, void *userData, char **outJson);
 
 /** Process-wide settings of a host that embeds ddbt, as a JSON object; every member optional,
  * the others keep their value. Checked whole before anything changes.

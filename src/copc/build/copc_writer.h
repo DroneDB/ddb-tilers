@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "copc/build/key_mapper.h"
+#include "copc/build/las_bytes.h"
 #include "core/util/status.h"
 
 namespace ddbt::copc::build {
@@ -66,9 +67,6 @@ struct CopcWriteStats {
     /// The points of the largest node.
     uint64_t maxNodePoints = 0;
 };
-
-/// The largest payload of a VLR (its record length is 16 bits).
-inline constexpr size_t kMaxVlrPayload = 65535;
 
 /// InvalidArgument when a field does not fit the header or its VLR (the WKT and its NUL, the
 /// extra-bytes descriptors): a COPC without its CRS or its descriptors would be read wrong.

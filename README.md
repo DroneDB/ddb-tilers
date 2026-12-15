@@ -11,7 +11,7 @@ less memory, and output that does not depend on the number of threads. The outpu
 DroneDB's: the same COG grid, codecs and statistics sidecar, the same tile coordinates and
 pixels, so a tile server can switch between the two and compare them.
 
-Status: version 0.16.2, under active development. The C API is not stable yet.
+Status: version 0.17.0, under active development. The C API is not stable yet.
 
 ## What it does
 
@@ -210,6 +210,7 @@ C API (`include/ddbt/ddbt.h`; the functions follow DroneDB's libddb signatures):
 |---|---|
 | `ddbtBuildCog(input, output, optionsJson)` | Build a COG. Options: `codec` (`lzw`, `deflate`, `zstd`), `level`, `jpegQuality`, `noJpeg`, `memoryMb`, `statistics`, `sourceStatistics` (path where the exact statistics of the input's pixels, counted in the build pass, are written in the schema of the `.stats.json` sidecar), `report` (path of a JSON build report) |
 | `ddbtBuildCopc(input, output, optionsJson)` | Build a COPC. Options: `inputs` (more files to merge), `threads`, `memoryMb`, `tempDir`, `metadata`, `metadataPath`, `report`, `targetCrs`, `dropCrs` |
+| `ddbtClipCopc(input, output, optionsJson, progress, userData, outJson)` | Cut a plain LAZ 1.4 file out of a COPC: the points inside or outside up to 64 boxes (centre and three edge vectors), at full resolution, with the point format, scale, offset, CRS and extra bytes of the COPC. Options: `keep` (`inside`, `outside`), `match` (`any`, `all`), `boxes`, `maxBytes` (`DDBT_ERR_TOO_LARGE` past it), `threads`. The bytes do not depend on the threads; `progress` stops the clip at the next node |
 | `ddbtBuildCog2(...)`, `ddbtBuildCopc2(...)` | The same builds with a progress callback (fraction and phase) |
 | `ddbtIsOptimizedCog(input, outOptimized)` | Whether a raster is an optimized COG (EPSG:3857, 256 or 512 px tiles, overviews), which a COG build encodes again without a warp |
 | `ddbtPointCloudInfo(input, readBounds, outJson)` | Point count, bounds, CRS (as the file states it) and PDAL's dimension names of a LAS, LAZ, COPC, PLY, E57, XYZ or PTS point cloud |

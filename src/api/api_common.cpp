@@ -46,6 +46,8 @@ ddbtErr CodeOf(const Status& status) noexcept {
         case StatusCode::kUnsupported: return DDBT_ERR_NOT_IMPLEMENTED;
         case StatusCode::kCancelled: return DDBT_ERR_CANCELED;
         case StatusCode::kNoSpace: return DDBT_ERR_NO_SPACE;
+        case StatusCode::kRefused: return DDBT_ERR_REFUSED;
+        case StatusCode::kTooLarge: return DDBT_ERR_TOO_LARGE;
         default: return DDBT_ERR_EXCEPTION;
     }
 }

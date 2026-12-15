@@ -843,6 +843,15 @@ std::atomic<ThreadPool*> gDefaultPool{nullptr};
 size_t gDefaultThreads = 0;
 }  // namespace
 
+std::unique_ptr<ThreadPool> MakeCappedPool(size_t threads, const std::string& name) {
+    if (threads == 0) return nullptr;
+    ThreadPoolOptions o;
+    o.threads = threads - 1;
+    o.zeroWorkers = threads == 1;
+    o.name = name;
+    return std::make_unique<ThreadPool>(o);
+}
+
 ThreadPool& DefaultPool() {
     if (ThreadPool* p = gDefaultPool.load(std::memory_order_acquire)) return *p;
     std::lock_guard lock(gDefaultMutex);

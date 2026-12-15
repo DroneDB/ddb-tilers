@@ -406,6 +406,11 @@ size_t DefaultThreadCount();
 /// Process-wide pool, created on first use with DefaultThreadCount() workers.
 ThreadPool& DefaultPool();
 
+/// The pool of a call that caps its threads: a pool of its own whose workers and the calling
+/// thread are `threads` (a pool without workers for 1, where the caller runs every task), or null
+/// for 0, which stands for the default pool.
+std::unique_ptr<ThreadPool> MakeCappedPool(size_t threads, const std::string& name);
+
 /// Sets the default pool's worker count. Only before the first DefaultPool() call (or after
 /// ShutdownDefaultPool()); returns false (and changes nothing) while a default pool exists.
 bool SetDefaultPoolThreads(size_t threads);

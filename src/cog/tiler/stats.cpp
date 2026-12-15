@@ -491,14 +491,7 @@ std::vector<std::optional<BandStatistics>> ComputePass(const CogSource& src, con
                                                        const std::optional<double>& nodata, stats::StatsMode mode,
                                                        const StatsPassOptions& options = {}) {
     // A cap of threads: a pool of its own, the calling thread one of them (as a COPC build with "threads")
-    std::unique_ptr<exec::ThreadPool> ownPool;
-    if (options.threads > 0) {
-        exec::ThreadPoolOptions po;
-        po.threads = options.threads - 1;
-        po.zeroWorkers = options.threads == 1;
-        po.name = "ddbt-stats";
-        ownPool = std::make_unique<exec::ThreadPool>(po);
-    }
+    const std::unique_ptr<exec::ThreadPool> ownPool = exec::MakeCappedPool(options.threads, "ddbt-stats");
     PassPlan pp;
     if (ownPool) pp.pool = ownPool.get();
     pp.options = &options;

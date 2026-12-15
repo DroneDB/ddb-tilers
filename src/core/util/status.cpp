@@ -23,6 +23,8 @@ const char* StatusCodeName(StatusCode code) noexcept {
         case StatusCode::kResourceExhausted: return "ResourceExhausted";
         case StatusCode::kCancelled: return "Cancelled";
         case StatusCode::kNoSpace: return "NoSpace";
+        case StatusCode::kRefused: return "Refused";
+        case StatusCode::kTooLarge: return "TooLarge";
         case StatusCode::kInternal: return "Internal";
     }
     return "Unknown";
@@ -60,6 +62,8 @@ Status Unsupported(std::string message) { return {StatusCode::kUnsupported, std:
 Status ResourceExhausted(std::string message) { return {StatusCode::kResourceExhausted, std::move(message)}; }
 Status Cancelled(std::string message) { return {StatusCode::kCancelled, std::move(message)}; }
 Status InternalError(std::string message) { return {StatusCode::kInternal, std::move(message)}; }
+Status Refused(std::string message) { return {StatusCode::kRefused, std::move(message)}; }
+Status TooLarge(std::string message) { return {StatusCode::kTooLarge, std::move(message)}; }
 
 Status ErrnoStatus(std::string_view what, int err) {
     std::string m(what);

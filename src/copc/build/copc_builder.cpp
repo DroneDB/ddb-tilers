@@ -17,6 +17,7 @@
 
 #include "copc/build/bin_store.h"
 #include "copc/build/copc_writer.h"
+#include "copc/build/las_bytes.h"
 #include "copc/build/morton.h"
 #include "copc/build/node_encoder.h"
 #include "copc/build/point_transform.h"
@@ -93,9 +94,7 @@ struct TaskRef {
 /// Bounds, counts and colour seen by the scatter pass (merged from the tasks). The largest red,
 /// green or blue and the largest near infrared: 0 when no point has any (ChooseWrittenFormat).
 struct ScatterStats {
-    std::array<int32_t, 3> minI{INT32_MAX, INT32_MAX, INT32_MAX};
-    std::array<int32_t, 3> maxI{INT32_MIN, INT32_MIN, INT32_MIN};
-    std::array<uint64_t, 15> byReturn{};
+    PointExtent extent;
     double gpsMin = std::numeric_limits<double>::infinity();
     double gpsMax = -std::numeric_limits<double>::infinity();
     uint16_t maxColor = 0;
@@ -104,11 +103,7 @@ struct ScatterStats {
     bool outside = false;
 
     void Merge(const ScatterStats& o) {
-        for (size_t a = 0; a < 3; ++a) {
-            minI[a] = std::min(minI[a], o.minI[a]);
-            maxI[a] = std::max(maxI[a], o.maxI[a]);
-        }
-        for (size_t i = 0; i < 15; ++i) byReturn[i] += o.byReturn[i];
+        extent.Merge(o.extent);
         gpsMin = std::min(gpsMin, o.gpsMin);
         gpsMax = std::max(gpsMax, o.gpsMax);
         maxColor = std::max(maxColor, o.maxColor);
@@ -266,14 +261,7 @@ public:
         for (size_t i = 0; i < n; ++i) {
             const uint8_t* r = b.records + i * rs;
             const int32_t x = LoadLE<int32_t>(r), y = LoadLE<int32_t>(r + 4), z = LoadLE<int32_t>(r + 8);
-            st_.minI[0] = std::min(st_.minI[0], x);
-            st_.maxI[0] = std::max(st_.maxI[0], x);
-            st_.minI[1] = std::min(st_.minI[1], y);
-            st_.maxI[1] = std::max(st_.maxI[1], y);
-            st_.minI[2] = std::min(st_.minI[2], z);
-            st_.maxI[2] = std::max(st_.maxI[2], z);
-            const uint8_t rn = r[readers::rec::kReturns] & 0x0F;
-            if (rn >= 1) ++st_.byReturn[rn - 1];
+            st_.extent.Add(x, y, z, r[readers::rec::kReturns]);
             const double g = LoadLE<double>(r + readers::rec::kGpsTime);
             st_.gpsMin = std::min(st_.gpsMin, g);
             st_.gpsMax = std::max(st_.gpsMax, g);
@@ -327,12 +315,8 @@ public:
 
     Status Run(const std::vector<std::string>& inputs, const std::string& output) {
         Timer total;
-        if (o_.threads > 0) {
-            exec::ThreadPoolOptions po;
-            po.threads = o_.threads - 1;
-            po.zeroWorkers = o_.threads == 1;
-            po.name = "ddbt-copc";
-            ownPool_ = std::make_unique<exec::ThreadPool>(po);
+        ownPool_ = exec::MakeCappedPool(o_.threads, "ddbt-copc");
+        if (ownPool_) {
             pool_ = ownPool_.get();
             threads_ = o_.threads;
         } else {
@@ -373,10 +357,7 @@ public:
             if (attempt > 0) return InternalError("points outside the cube after planning from their own bounds");
             // The header bounds were wrong: plan again from the real bounds.
             r_.restarted = true;
-            for (size_t a = 0; a < 3; ++a) {
-                bounds_.min[a] = MulAddUnfused(stats_.minI[a], spec_.scale[a], spec_.offset[a]);
-                bounds_.max[a] = MulAddUnfused(stats_.maxI[a], spec_.scale[a], spec_.offset[a]);
-            }
+            stats_.extent.Bounds(spec_.scale, spec_.offset, bounds_.min, bounds_.max);
             DDBT_TRY(ChooseQuantization(false));
             ChooseCube();
             store_.reset();
@@ -1197,11 +1178,8 @@ private:
         DDBT_TRY(w.AddNode(0, 0, static_cast<uint32_t>(root.size()), chunk));
 
         CopcFinalInfo fin;
-        for (size_t a = 0; a < 3; ++a) {
-            fin.min[a] = MulAddUnfused(stats_.minI[a], spec_.scale[a], spec_.offset[a]);
-            fin.max[a] = MulAddUnfused(stats_.maxI[a], spec_.scale[a], spec_.offset[a]);
-        }
-        fin.pointsByReturn = stats_.byReturn;
+        stats_.extent.Bounds(spec_.scale, spec_.offset, fin.min, fin.max);
+        fin.pointsByReturn = stats_.extent.byReturn;
         fin.cube = cube_;
         fin.spacing = 2 * cube_.halfSize / 128;
         fin.gpsTimeMin = std::isfinite(stats_.gpsMin) ? stats_.gpsMin : 0;

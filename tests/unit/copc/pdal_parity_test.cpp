@@ -15,9 +15,11 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -26,6 +28,8 @@
 #include <string>
 #include <vector>
 
+#include "cog/tiler/json_lite.h"
+#include "copc/build/copc_clip.h"
 #include "copc/copc/copc_file.h"
 #include "copc/copc/node_decoder.h"
 #include "copc/las/las_header.h"
@@ -42,6 +46,9 @@ using testing::MultisetHash;
 
 std::string PdalBinary() {
     if (const char* e = std::getenv("DDBT_PDAL")) return e;
+    for (const char* candidate : {"/mnt/data/repos/DroneDB/build/vcpkg_installed/x64-linux/tools/pdal/pdal",
+                                  "/mnt/data/repos/DroneDB/vcpkg/packages/pdal_x64-linux-release/tools/pdal/pdal"})
+        if (fs::exists(candidate)) return candidate;
     return "/mnt/data/repos/DroneDB/build/vcpkg_installed/x64-linux/tools/pdal/pdal";
 }
 
@@ -254,6 +261,112 @@ TEST(CopcPdalParity, SamePointsAsReadersCopc) {
     }
     std::error_code ec;
     fs::remove_all(TmpDir(), ec);
+}
+
+// The file a clip writes is read by PDAL as any LAZ 1.4 file: the points that PDAL counts and the bounds and
+// return numbers of the points it reads are those of the header, for the points inside and for those outside.
+TEST(CopcPdalParity, AClipFileIsWhatItsHeaderSays) {
+    namespace json = cog::tiler::json;
+    if (!fs::exists(PdalBinary())) GTEST_SKIP() << "no pdal at " << PdalBinary() << " (set DDBT_PDAL)";
+    const fs::path dir = fs::temp_directory_path() / ("ddbt-clip-parity-" + ddbt::test::ProcessIdString());
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    // A COPC of format 8 with two extra bytes: the root and three children, 100 m wide, with points all over.
+    testing::SynthCopc cloud;
+    cloud.format = 8;
+    cloud.extraBytes = 2;
+    cloud.wkt =
+        "PROJCS[\"WGS 84 / UTM zone 15N\",GEOGCS[\"WGS 84\",DATUM[\"WGS_1984\",SPHEROID[\"WGS 84\",6378137,298.257223563]],"
+        "PRIMEM[\"Greenwich\",0],UNIT[\"degree\",0.0174532925199433]],PROJECTION[\"Transverse_Mercator\"],"
+        "PARAMETER[\"latitude_of_origin\",0],PARAMETER[\"central_meridian\",-93],PARAMETER[\"scale_factor\",0.9996],"
+        "PARAMETER[\"false_easting\",500000],PARAMETER[\"false_northing\",0],UNIT[\"metre\",1],AUTHORITY[\"EPSG\",\"32615\"]]";
+    std::vector<uint8_t> descriptor(192, 0);  // one unsigned short named "extra"
+    descriptor[2] = 3;
+    std::memcpy(descriptor.data() + 4, "extra", 5);
+    cloud.vlrs = {{"LASF_Spec", 4, descriptor}};
+    struct Part {
+        NodeKey key;
+        std::array<int32_t, 3> at;
+    };
+    uint32_t seed = 1;
+    for (const Part& part : {Part{{0, 0, 0, 0}, {5000, 5000, 5000}}, Part{{1, 0, 0, 0}, {2500, 2500, 2500}},
+                             Part{{1, 1, 1, 1}, {7500, 7500, 7500}}, Part{{1, 1, 0, 0}, {7500, 2500, 2500}}}) {
+        testing::SynthOptions so;
+        so.format = 8;
+        so.extraBytes = 2;
+        so.seed = seed++;
+        so.spread = 2000;
+        for (size_t a = 0; a < 3; ++a) so.base[a] = part.at[a];
+        testing::SynthNode node;
+        node.key = part.key;
+        node.count = 5000;
+        node.records = testing::SynthRecords(node.count, so);
+        cloud.nodes.push_back(std::move(node));
+    }
+    const std::string source = (dir / "cloud.copc.laz").string();
+    {
+        const std::vector<uint8_t> bytes = testing::BuildCopcBytes(cloud);
+        std::ofstream f(source, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        ASSERT_TRUE(f.good());
+    }
+
+    const double c = std::cos(0.5), n = std::sin(0.5);
+    build::ClipBox box;
+    box.center = {40, 45, 50};
+    box.axes = {{{60 * c, 60 * n, 0}, {-50 * n, 50 * c, 0}, {0, 0, 40}}};
+    for (const bool inside : {true, false}) {
+        SCOPED_TRACE(inside ? "inside" : "outside");
+        build::ClipOptions o;
+        o.keepInside = inside;
+        o.boxes = {box};
+        const std::string clip = (dir / "clip.laz").string(), stats = (dir / "stats.json").string();
+        build::ClipResult result;
+        const Status st = build::ClipCopc(source, clip, o, &result);
+        ASSERT_TRUE(st.ok()) << st.ToString();
+        ASSERT_GT(result.points, 0u);
+        const std::string cmd = PdalBinary() + " info --stats --dimensions=X,Y,Z,ReturnNumber --enumerate=ReturnNumber '" +
+                                clip + "' > '" + stats + "' 2>/dev/null";
+        ASSERT_EQ(std::system(cmd.c_str()), 0) << cmd;
+        std::ifstream in(stats);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const auto j = json::Parse(text);
+        ASSERT_TRUE(j && j->IsObject()) << text;
+        auto file = io::OpenByteSource(clip);
+        ASSERT_TRUE(file.ok());
+        auto meta = las::ReadMetadata(**file);
+        ASSERT_TRUE(meta.ok());
+        const las::LasHeader& h = meta->header;
+        EXPECT_EQ(h.pointCount, result.points);
+        const json::Value* statistic = j->Find("stats") != nullptr ? j->Find("stats")->Find("statistic") : nullptr;
+        ASSERT_NE(statistic, nullptr) << text;
+        size_t seen = 0;
+        for (const json::Value& d : statistic->arr) {
+            const std::string name = d.Find("name") != nullptr ? d.Find("name")->str : "";
+            // PDAL prints its numbers to 6 digits after the point.
+            if (name == "X" || name == "Y" || name == "Z") {
+                const size_t a = static_cast<size_t>(name[0] - 'X');
+                EXPECT_EQ(static_cast<uint64_t>(d.Find("count")->num), h.pointCount) << name;
+                EXPECT_NEAR(d.Find("minimum")->num, h.min[a], 2e-6) << name;
+                EXPECT_NEAR(d.Find("maximum")->num, h.max[a], 2e-6) << name;
+                ++seen;
+            } else if (name == "ReturnNumber") {
+                const json::Value* values = d.Find("values");
+                ASSERT_NE(values, nullptr) << text;
+                // PDAL lists the distinct return numbers it reads: those that the header counts.
+                std::vector<int> listed, counted;
+                for (const json::Value& v : values->arr) listed.push_back(static_cast<int>(v.num));
+                for (size_t r = 0; r < 15; ++r)
+                    if (h.pointsByReturn[r] > 0) counted.push_back(static_cast<int>(r) + 1);
+                EXPECT_EQ(listed, counted);
+                ++seen;
+            }
+        }
+        EXPECT_EQ(seen, 4u) << text;
+        fs::remove(clip);
+    }
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }
 
 }  // namespace
