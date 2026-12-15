@@ -145,6 +145,7 @@ struct SynthCopc {
     std::vector<SynthRecord> vlrs;   // after the WKT
     std::vector<SynthRecord> evlrs;  // after the hierarchy
     uint32_t lazOptions = 0;         // the options word of the LAZ VLR (a COPC of another writer may set bits)
+    bool boundsOfPoints = false;     // the header bounds are those of the points, not of the root cube
     std::vector<SynthNode> nodes;
 };
 
@@ -161,11 +162,30 @@ inline std::vector<uint8_t> BuildCopcBytes(const SynthCopc& s) {
     Put<uint16_t>(f, 94, 375);
     f[104] = static_cast<uint8_t>(s.format | 0x80);
     Put<uint16_t>(f, 105, rs);
+    double lo[3], hi[3];
+    for (int i = 0; i < 3; ++i) {
+        lo[i] = s.center[i] - s.halfSize;
+        hi[i] = s.center[i] + s.halfSize;
+    }
+    if (s.boundsOfPoints) {
+        for (int i = 0; i < 3; ++i) {
+            lo[i] = 1e300;
+            hi[i] = -1e300;
+        }
+        for (const SynthNode& n : s.nodes)
+            for (uint32_t k = 0; k < n.count; ++k)
+                for (int i = 0; i < 3; ++i) {
+                    const uint8_t* at = n.records.data() + size_t{k} * rs + 4 * static_cast<size_t>(i);
+                    const double v = Get<int32_t>(at) * s.scale[i] + s.offset[i];
+                    lo[i] = std::min(lo[i], v);
+                    hi[i] = std::max(hi[i], v);
+                }
+    }
     for (int i = 0; i < 3; ++i) {
         Put<double>(f, 131 + 8 * static_cast<size_t>(i), s.scale[i]);
         Put<double>(f, 155 + 8 * static_cast<size_t>(i), s.offset[i]);
-        Put<double>(f, 179 + 16 * static_cast<size_t>(i), s.center[i] + s.halfSize);
-        Put<double>(f, 187 + 16 * static_cast<size_t>(i), s.center[i] - s.halfSize);
+        Put<double>(f, 179 + 16 * static_cast<size_t>(i), hi[i]);
+        Put<double>(f, 187 + 16 * static_cast<size_t>(i), lo[i]);
     }
     auto addVlr = [&f](const char* user, uint16_t record, const std::vector<uint8_t>& data) {
         const size_t at = f.size();

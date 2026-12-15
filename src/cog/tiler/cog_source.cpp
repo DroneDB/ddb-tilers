@@ -29,6 +29,7 @@
 #include "core/cache/sharded_lru.h"
 #include "core/crs/crs.h"
 #include "core/io/byte_source.h"
+#include "core/io/utf8_path.h"
 
 namespace ddbt::cog::tiler {
 
@@ -85,25 +86,13 @@ FileState StatFile(const std::string& path) {
     }
     // Not openable for its attributes: whether it exists (the open then reports the error).
     std::error_code ec;
-    const std::filesystem::path p(std::u8string(path.begin(), path.end()));
+    const std::filesystem::path p = io::U8Path(path);
     const auto status = std::filesystem::status(p, ec);
     if (ec || !std::filesystem::exists(status)) return st;
     st.exists = true;
     st.regular = std::filesystem::is_regular_file(status);
 #endif
     return st;
-}
-
-// The absolute path with "." / ".." and symbolic links resolved (the path as given when that fails).
-std::string CanonicalOf(const std::string& path) {
-    std::error_code ec;
-    const std::filesystem::path p(std::u8string(path.begin(), path.end()));
-    const std::filesystem::path abs = std::filesystem::absolute(p, ec);
-    if (ec) return path;
-    const std::filesystem::path canon = std::filesystem::weakly_canonical(abs, ec);
-    if (ec) return path;
-    const std::u8string u = canon.u8string();
-    return std::string(u.begin(), u.end());
 }
 
 std::string IdentityKeyOf(const std::string& canonicalPath, const FileIdentity& id) {
@@ -314,7 +303,7 @@ std::shared_ptr<const CogSource> CogSource::Open(const std::string& path, Source
     const FileState st = StatFile(path);
     if (!st.exists) throw TileError(TileErrorCode::kNotFound, path + " does not exist");
     std::shared_ptr<CogSource> s(new CogSource());
-    s->Init(path, CanonicalOf(path), st.id, use);
+    s->Init(path, io::CanonicalOf(path), st.id, use);
     return s;
 }
 
@@ -357,7 +346,7 @@ std::shared_ptr<const CogSource> CogSource::Get(const std::string& path, SourceU
         std::shared_ptr<const CogSource> src;
         std::exception_ptr err;
         try {
-            const std::string canon = CanonicalOf(path);
+            const std::string canon = io::CanonicalOf(path);
             const std::string canonKey =
                 use == SourceUse::kRead ? std::string("\x01read\x01") + canon : canon;
             src = FindCanonical(canonKey, st.id);

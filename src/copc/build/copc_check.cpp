@@ -71,15 +71,8 @@ Expected<CopcCheckReport> CheckCopc(const std::string& path, size_t threads) {
         }
     }
 
-    std::unique_ptr<exec::ThreadPool> own;
-    exec::ThreadPool* pool = &exec::DefaultPool();
-    if (threads > 0) {
-        exec::ThreadPoolOptions po;
-        po.threads = threads - 1;
-        po.zeroWorkers = threads == 1;
-        own = std::make_unique<exec::ThreadPool>(po);
-        pool = own.get();
-    }
+    const std::unique_ptr<exec::ThreadPool> own = exec::MakeCappedPool(threads, "ddbt-check");
+    exec::ThreadPool* pool = own ? own.get() : &exec::DefaultPool();
     std::mutex mu;
     r.depths.resize(static_cast<size_t>(r.maxDepth) + 1);
     const double halfStep[3] = {h.scale[0] / 2, h.scale[1] / 2, h.scale[2] / 2};

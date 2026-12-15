@@ -434,9 +434,13 @@ TEST(CopcClip, OptionsThatAreNotValidAreRefused) {
         const ClipRun run = Clip(cloud, dir.In("clip.laz"), Options(true, ClipMatch::kAny, boxes));
         EXPECT_EQ(run.status.code(), StatusCode::kInvalidArgument);
     }
-    // Sixty-four boxes are many but fine; the input is not the output.
+    // Sixty-four boxes are many but fine; the input is not the output, under any of its names.
     EXPECT_TRUE(Clip(cloud, dir.In("clip.laz"), Options(true, ClipMatch::kAny, std::vector<ClipBox>(64, kStraight))).status.ok());
-    EXPECT_EQ(ClipCopc(cloud.path, cloud.path, Options(true, ClipMatch::kAny, {kStraight})).code(), StatusCode::kInvalidArgument);
+    fs::create_directory_symlink(dir.dir, dir.dir / "link");
+    for (const fs::path& same : {fs::path(cloud.path), dir.dir / "." / "cloud.copc.laz", dir.dir / "link" / "cloud.copc.laz"}) {
+        SCOPED_TRACE(same.string());
+        EXPECT_EQ(ClipCopc(cloud.path, same.string(), Options(true, ClipMatch::kAny, {kStraight})).code(), StatusCode::kInvalidArgument);
+    }
     EXPECT_EQ(ClipCopc(dir.In("missing.copc.laz"), dir.In("clip.laz"), Options(true, ClipMatch::kAny, {kStraight})).code(),
               StatusCode::kNotFound);
 }
@@ -504,6 +508,8 @@ TEST(CopcClip, NodesThatCannotHoldAPointToKeepAreNotRead) {
 // A COPC of another writer: its VLRs and EVLRs (GeoTIFF keys, a WKT, an extra-bytes descriptor of an array type,
 // an EVLR beyond 64 KiB) are copied as they are but for the COPC records and the LAZ VLR, which is written again;
 // a source whose LAZ VLR is not the one written has its nodes compressed again, and the points are the same.
+// A source whose nodes hold points outside their cube (and whose header bounds leave the cube of the root) is
+// clipped to the same points: the node a box holds is not copied whole, the nodes no box meets are read.
 TEST(CopcClip, RecordsOfAnotherWriterAreCopiedAndItsChunksCompressedAgainWhenTheyDoNotFit) {
     struct Node {
         NodeKey key;
@@ -511,14 +517,20 @@ TEST(CopcClip, RecordsOfAnotherWriterAreCopiedAndItsChunksCompressedAgainWhenThe
         size_t count;
         std::array<int32_t, 3> at;  // where its points are, in the integers of the file
     };
-    for (const uint32_t lazOptions : {0u, 1u}) {
-        SCOPED_TRACE("LAZ options " + std::to_string(lazOptions));
+    struct Row {
+        uint32_t lazOptions;
+        bool stray;       // points outside the cube of their node
+        uint64_t copied;  // nodes copied as they are, inside
+    };
+    for (const Row row : {Row{0, false, 1}, Row{1, false, 0}, Row{0, true, 0}}) {
+        SCOPED_TRACE("LAZ options " + std::to_string(row.lazOptions) + (row.stray ? ", points outside their cube" : ""));
         const Scratch dir("another");
         syn::SynthCopc s;
         s.format = 7;
         s.extraBytes = 3;
         s.wkt = kWkt;
-        s.lazOptions = lazOptions;
+        s.lazOptions = row.lazOptions;
+        s.boundsOfPoints = row.stray;
         syn::SynthExtraBytes normals;
         normals.dataType = 22;  // 3 x char: an array type that the builder would write as scalars
         normals.name = "normals";
@@ -531,11 +543,12 @@ TEST(CopcClip, RecordsOfAnotherWriterAreCopiedAndItsChunksCompressedAgainWhenThe
         s.vlrs = {{"LASF_Projection", 34735, geoKeys}, {"LASF_Projection", 34736, geoDoubles}, {"LASF_Spec", 4, descriptor},
                   {"vendor", 42, {1, 2, 3}}};
         s.evlrs = {{"vendor", 77, big}};
-        // The root and three of its children, each with its points inside its cube (the cloud is 100 m wide).
+        // The root and three of its children, each with its points inside its cube (the cloud is 100 m wide); or the
+        // first child with points from 35 to 65 m (its cube is 0 to 50 m) and the second with points up to 110 m.
         std::vector<uint8_t> all;
         const std::vector<Node> nodes = {{{0, 0, 0, 0}, 1000, 300, {5000, 5000, 5000}},
-                                         {{1, 0, 0, 0}, 1500, 200, {2500, 2500, 2500}},
-                                         {{1, 1, 1, 1}, 1500, 200, {7500, 7500, 7500}},
+                                         {{1, 0, 0, 0}, 1500, 200, row.stray ? std::array{5000, 5000, 4500} : std::array{2500, 2500, 2500}},
+                                         {{1, 1, 1, 1}, 1500, 200, row.stray ? std::array{9500, 9500, 9500} : std::array{7500, 7500, 7500}},
                                          {{1, 1, 0, 0}, 1500, 150, {7500, 2500, 2500}}};
         uint32_t seed = 1;
         for (const Node& n : nodes) {
@@ -562,40 +575,44 @@ TEST(CopcClip, RecordsOfAnotherWriterAreCopiedAndItsChunksCompressedAgainWhenThe
         auto file = CopcFile::Open(source);
         ASSERT_TRUE(file.ok()) << file.status().ToString();
         cloud.source.meta = (*file)->metadata();
-        // A box that holds the first child whole (its cube is 0 to 50 m) and the lower corner of the others' cubes.
-        const ClipOptions o = Options(true, ClipMatch::kAny, {Axis({25, 25, 25}, {60, 60, 60})});
-        const std::vector<uint8_t> expected = BruteForce(cloud, o);
-        ASSERT_GT(expected.size(), 0u);
-        ASSERT_LT(expected.size(), all.size());
-        const ClipRun run = Clip(cloud, out, o);
-        ASSERT_TRUE(run.status.ok()) << run.status.ToString();
-        EXPECT_EQ(run.stats.copied, lazOptions == 0 ? 1u : 0u) << "the chunk of a node is copied only when its LAZ VLR is ours";
-        EXPECT_GE(run.stats.clipped, 1u);
+        for (const bool inside : {true, false}) {
+            SCOPED_TRACE(inside ? "inside" : "outside");
+            // A box that holds the first child's cube (0 to 50 m) whole and the lower corner of the others' cubes.
+            const ClipOptions o = Options(inside, ClipMatch::kAny, {Axis({25, 25, 25}, {60, 60, 60})});
+            const std::vector<uint8_t> expected = BruteForce(cloud, o);
+            ASSERT_GT(expected.size(), 0u);
+            ASSERT_LT(expected.size(), all.size());
+            const ClipRun run = Clip(cloud, out, o);
+            ASSERT_TRUE(run.status.ok()) << run.status.ToString();
+            EXPECT_EQ(run.stats.copied, inside ? row.copied : 0u)
+                << "the chunk of a node is copied only when its LAZ VLR is ours and its points are in its cube";
+            EXPECT_GE(run.stats.clipped, 1u);
 
-        const Points clip = ReadPoints(out);
-        EXPECT_TRUE(clip.records == expected);
-        ExpectHeaderDescribes(clip, cloud.source, expected);
-        // The records of the source in order, the COPC ones left out and the LAZ VLR written again.
-        const std::vector<uint8_t> bytes = syn::ReadBytes(out);
-        auto payloadOf = [&](const las::VlrRecord& r) {
-            return std::vector<uint8_t>(bytes.begin() + static_cast<std::ptrdiff_t>(r.dataOffset),
-                                        bytes.begin() + static_cast<std::ptrdiff_t>(r.dataOffset + r.dataSize));
-        };
-        std::vector<std::tuple<std::string, uint16_t, std::vector<uint8_t>>> got, want;
-        for (const las::VlrRecord& r : clip.meta.vlrs) got.emplace_back(r.userId, r.recordId, payloadOf(r));
-        want.emplace_back("laszip encoded", 22204, LazVlrPayload(7, 3));
-        const std::string wkt = std::string(kWkt) + '\0';
-        want.emplace_back("LASF_Projection", 2112, std::vector<uint8_t>(wkt.begin(), wkt.end()));
-        want.emplace_back("LASF_Projection", 34735, geoKeys);
-        want.emplace_back("LASF_Projection", 34736, geoDoubles);
-        want.emplace_back("LASF_Spec", 4, descriptor);
-        want.emplace_back("vendor", 42, std::vector<uint8_t>{1, 2, 3});
-        EXPECT_EQ(got, want);
-        ASSERT_EQ(clip.meta.evlrs.size(), 1u);
-        EXPECT_EQ(clip.meta.evlrs[0].userId, "vendor");
-        EXPECT_EQ(clip.meta.evlrs[0].recordId, 77);
-        EXPECT_TRUE(payloadOf(clip.meta.evlrs[0]) == big);
-        EXPECT_EQ(clip.meta.header.evlrCount, 1u);
+            const Points clip = ReadPoints(out);
+            EXPECT_TRUE(clip.records == expected);
+            ExpectHeaderDescribes(clip, cloud.source, expected);
+            // The records of the source in order, the COPC ones left out and the LAZ VLR written again.
+            const std::vector<uint8_t> bytes = syn::ReadBytes(out);
+            auto payloadOf = [&](const las::VlrRecord& r) {
+                return std::vector<uint8_t>(bytes.begin() + static_cast<std::ptrdiff_t>(r.dataOffset),
+                                            bytes.begin() + static_cast<std::ptrdiff_t>(r.dataOffset + r.dataSize));
+            };
+            std::vector<std::tuple<std::string, uint16_t, std::vector<uint8_t>>> got, want;
+            for (const las::VlrRecord& r : clip.meta.vlrs) got.emplace_back(r.userId, r.recordId, payloadOf(r));
+            want.emplace_back("laszip encoded", 22204, LazVlrPayload(7, 3));
+            const std::string wkt = std::string(kWkt) + '\0';
+            want.emplace_back("LASF_Projection", 2112, std::vector<uint8_t>(wkt.begin(), wkt.end()));
+            want.emplace_back("LASF_Projection", 34735, geoKeys);
+            want.emplace_back("LASF_Projection", 34736, geoDoubles);
+            want.emplace_back("LASF_Spec", 4, descriptor);
+            want.emplace_back("vendor", 42, std::vector<uint8_t>{1, 2, 3});
+            EXPECT_EQ(got, want);
+            ASSERT_EQ(clip.meta.evlrs.size(), 1u);
+            EXPECT_EQ(clip.meta.evlrs[0].userId, "vendor");
+            EXPECT_EQ(clip.meta.evlrs[0].recordId, 77);
+            EXPECT_TRUE(payloadOf(clip.meta.evlrs[0]) == big);
+            EXPECT_EQ(clip.meta.header.evlrCount, 1u);
+        }
     }
 }
 

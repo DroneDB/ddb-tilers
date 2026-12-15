@@ -7,9 +7,11 @@
 // The nodes of the octree are classified against the boxes before they are read (ClipVolumes): a
 // node that holds no point to keep is not decoded, a node whose points are all kept is copied as
 // the chunk it is (only its coordinates and returns are decoded, for the header), and only a node
-// that a box crosses is decoded, tested point by point and compressed again. Nodes are processed
-// on several threads and their results are written in the order of the file, so the output is
-// the same bytes whatever the number of threads.
+// that a box crosses is decoded, tested point by point and compressed again. A node that is
+// decoded and holds a point outside its cube (a COPC of another writer may) is tested point by
+// point against every box; when the header bounds leave the cube of the root, no node is left
+// unread. Nodes are processed on several threads and their results are written in the order of
+// the file, so the output is the same bytes whatever the number of threads.
 #pragma once
 
 #include <cstdint>

@@ -33,6 +33,7 @@
 
 #include "cog/tiler/cog_source.h"
 #include "cog/tiler/json_lite.h"
+#include "core/io/utf8_path.h"
 #include "cog/tiler/stats_kernel.h"
 #include "core/exec/parallel_for.h"
 #include "core/exec/task_group.h"
@@ -108,7 +109,7 @@ std::shared_ptr<PassEntry> PassEntryOf(const std::string& identity, const std::s
 
 namespace fs = std::filesystem;
 
-fs::path U8Path(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
+using io::U8Path;
 
 fs::path SidecarOf(const std::string& raster) { return U8Path(raster + ".stats.json"); }
 
